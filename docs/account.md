@@ -225,6 +225,23 @@ The console is admin-only, so an admin starts authenticator setup and sees the s
 3. Enter a wrong code once. It should stay on the code prompt. The right code should then sign in.
 4. To use email instead, turn the authenticator off, save an email address, turn on Require email code, and save a mail server. The next sign-in should email a code and accept it.
 
+## OpenID Connect
+
+The client asks `GET /api/login-options`. Each saved login service is returned as `oidc/` plus its name, which adds a button on the sign-in dialog. The client then calls `POST /api/oidc/auth` and opens the returned URL. The browser comes back to `/api/oidc/callback`. The client polls `GET /api/oidc/auth-query` until the sign-in is finished. Until then the response says `No authed oidc is found`, which is the text the client waits on.
+
+The account is keyed by the login service and its subject. A preferred username that already belongs to someone else is not reused, so this sign-in cannot take over a password account. The first account on an empty server, including one created this way, is the admin.
+
+The issuer URL and the redirect URL must be `https`, or `http` on `127.0.0.1` or `localhost`. The token and userinfo addresses published by the issuer must stay on that same origin. The client secret is stored in the database and is not shown again.
+
+LDAP is not a separate call in this client. Checking a password against a directory would need a directory server to test against, and this change does not include one.
+
+### Manual test: OpenID Connect
+
+1. At the login service, register a client whose redirect URL is `https://your-name.example:21114/api/oidc/callback`.
+2. On the OIDC page, save the name, issuer URL, client id, client secret, and that redirect URL.
+3. In the client, the sign-in dialog should show that name. Choose it, sign in at the login service, and close the browser window. The client should show the device list.
+4. Sign in again with the same login service. It should be the same account, not a second one.
+
 ## Milestones after this one
 
 Each of these should be its own change.
@@ -233,8 +250,8 @@ Each of these should be its own change.
 2. **Web console.** Done.
 3. **Strategies.** Done.
 4. **Audit.** Done.
-5. **Account 2FA and email.** This change.
-6. **OIDC.** The client already calls `/api/login-options`, `/api/oidc/auth`, and `/api/oidc/auth-query`. LDAP is not a separate call in this client. A later password check can ask a directory and still return the same access token. That needs a real directory to test, so it is not part of the OIDC work.
+5. **Account 2FA and email.** Done.
+6. **OIDC.** This change. LDAP is not a client call and is not included; it would need a directory to test.
 7. **Relays.** hbbs already takes several relays with `-r`. A console can store that list. This program should not start hbbr processes; that stays an operating-system or compose concern.
 
 ## Not implemented, and why
