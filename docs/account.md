@@ -195,14 +195,29 @@ The client overlays the keys it receives. A key removed from the strategy stays 
 4. Put the device in a device group, clear the device and user strategies, and assign a strategy to the group. The group strategy should apply.
 5. Try to save `relay-server` or `enable-account-trust`. The console should refuse.
 
+## Audit
+
+A signed-in device posts `POST /api/audit/conn`, `/api/audit/file`, and `/api/audit/alarm`. The body is the client's JSON, including `id`, `uuid`, and `nonce`. Success is an empty HTTP 200. The same nonce is stored once, including a retry after the five minutes a Pro server remembers it. A device that has not logged in is rejected, so an anonymous post is not stored.
+
+`GET /api/audit/conn/active?id=&session_id=` returns the connection's id as a JSON string. The client uses that id to `PUT /api/audit` with a note at the end of the connection. The note update requires the controller to be signed in.
+
+Records are kept for 180 days unless the console sets another number. 0 keeps them until the database is deleted. The Audit page lists the latest 100.
+
+### Manual test: audit
+
+1. Connect from one signed-in device to another. After the connection ends, the console Audit page should show a connection open and a connection close for that device.
+2. Transfer a file. A file row should appear.
+3. If the client asks for a note at the end, save one. The row should show that note.
+4. Turn the API off during a connection and start it again within a minute. The client retries, and the row should still appear once.
+
 ## Milestones after this one
 
 Each of these should be its own change.
 
 1. **Shared address books.** Done.
 2. **Web console.** Done.
-3. **Strategies.** This change.
-4. **Audit.** The client posts `/api/audit/{type}` for connections, file transfer, and alarms, and retries for about two minutes because a Pro server remembers the nonce for five minutes. Store them, answer 2xx, and expire them. Console actions are written by the server itself. The docs describe a retention period, with 0 meaning keep forever.
+3. **Strategies.** Done.
+4. **Audit.** This change.
 5. **Account 2FA and email.** The login UI already handles `tfa_check`, `email_check`, and `verificationCode`. TOTP can be added on the account. Email needs SMTP that the operator configures; without it there is nothing to send.
 6. **OIDC.** The client already calls `/api/login-options`, `/api/oidc/auth`, and `/api/oidc/auth-query`. LDAP is not a separate call in this client. A later password check can ask a directory and still return the same access token. That needs a real directory to test, so it is not part of the OIDC work.
 7. **Relays.** hbbs already takes several relays with `-r`. A console can store that list. This program should not start hbbr processes; that stays an operating-system or compose concern.

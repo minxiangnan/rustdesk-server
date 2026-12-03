@@ -166,6 +166,24 @@ impl Db {
                 stamp INTEGER NOT NULL
             );
             INSERT OR IGNORE INTO strategy_clock (id, stamp) VALUES (1, 0);
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS audit_events (
+                id INTEGER PRIMARY KEY,
+                kind TEXT NOT NULL,
+                nonce TEXT NOT NULL UNIQUE,
+                device_id TEXT NOT NULL,
+                session_id TEXT NOT NULL DEFAULT '',
+                guid TEXT NOT NULL DEFAULT '',
+                action TEXT NOT NULL DEFAULT '',
+                body TEXT NOT NULL,
+                note TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS audit_events_session ON audit_events(device_id, session_id);
+            CREATE INDEX IF NOT EXISTS audit_events_created ON audit_events(created_at);
             ",
         )
         .map_err(|err| err.to_string())?;
