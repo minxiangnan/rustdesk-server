@@ -1,0 +1,483 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>hbbs-api</title>
+<style>
+  body { font-family: sans-serif; margin: 1.5rem; color: #1a1a1a; background: #f6f5f2; }
+  h1 { font-size: 1.4rem; }
+  section, form, .card { background: #fff; border: 1px solid #ddd; border-radius: 6px; padding: 1rem; margin: 0 0 1rem; }
+  label { display: block; margin: 0.6rem 0 0.2rem; }
+  input, select, button { font: inherit; }
+  input, select { padding: 0.3rem 0.4rem; }
+  button { margin: 0.4rem 0.4rem 0 0; padding: 0.35rem 0.7rem; }
+  nav button { background: #fff; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { text-align: left; border-bottom: 1px solid #eee; padding: 0.35rem; vertical-align: top; }
+  .error { color: #8a1f1f; }
+  .hint { color: #444; max-width: 46rem; }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+<h1>hbbs-api</h1>
+<p class="hint">Sign in with an admin account. Group membership alone does not share devices. A user group lists who can reach its members, and which user groups or device groups its members can reach. A device group lists who can reach devices in it.</p>
+<p id="message" class="error"></p>
+<section id="login">
+  <form id="login-form">
+    <label for="login-user">Username</label>
+    <input id="login-user" autocomplete="username" required>
+    <label for="login-password">Password</label>
+    <input id="login-password" type="password" autocomplete="current-password" required>
+    <button type="submit">Sign in</button>
+  </form>
+</section>
+<section id="app" class="hidden">
+  <nav>
+    <button type="button" data-panel="users">Users</button>
+    <button type="button" data-panel="user-groups">User groups</button>
+    <button type="button" data-panel="devices">Devices</button>
+    <button type="button" data-panel="device-groups">Device groups</button>
+    <button type="button" data-panel="books">Address books</button>
+    <button type="button" id="logout">Sign out</button>
+  </nav>
+  <div id="panel"></div>
+</section>
+<script>
+const message = document.getElementById('message');
+const login = document.getElementById('login');
+const app = document.getElementById('app');
+const panel = document.getElementById('panel');
+
+function token() { return sessionStorage.getItem('hbbs_token') || ''; }
+function setMessage(text) { message.textContent = text || ''; }
+
+function h(tag, attrs, children) {
+  const node = document.createElement(tag);
+  Object.keys(attrs || {}).forEach(function (key) {
+    if (key === 'text') node.textContent = attrs[key];
+    else if (key === 'value') node.value = attrs[key];
+    else node.setAttribute(key, attrs[key]);
+  });
+  (children || []).forEach(function (child) { node.appendChild(child); });
+  return node;
+}
+
+async function call(method, path, body) {
+  const headers = {};
+  if (token()) headers.Authorization = 'Bearer ' + token();
+  let payload;
+  if (body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+    payload = JSON.stringify(body);
+  }
+  const response = await fetch(path, { method: method, headers: headers, body: payload });
+  const text = await response.text();
+  let data = null;
+  if (text) {
+    try { data = JSON.parse(text); } catch (err) { data = { error: text }; }
+  }
+  if (!response.ok) {
+    throw new Error(data && data.error ? data.error : ('HTTP ' + response.status));
+  }
+  return data;
+}
+
+function namesOf(grants, kind) {
+  return (grants || []).filter(function (grant) { return grant.type === kind; })
+    .map(function (grant) { return grant.name; }).join(', ');
+}
+
+function grantsFrom(field, kind) {
+  return field.value.split(',').map(function (part) { return part.trim(); })
+    .filter(Boolean).map(function (name) { return { type: kind, name: name }; });
+}
+
+function showApp(on) {
+  login.classList.toggle('hidden', on);
+  app.classList.toggle('hidden', !on);
+}
+
+document.getElementById('login-form').addEventListener('submit', function (event) {
+  event.preventDefault();
+  setMessage('');
+  call('POST', '/api/login', {
+    username: document.getElementById('login-user').value,
+    password: document.getElementById('login-password').value,
+    type: 'account'
+  }).then(function (data) {
+    if (!data || !data.user || !data.user.is_admin) {
+      setMessage('Admin only');
+      return;
+    }
+    sessionStorage.setItem('hbbs_token', data.access_token || '');
+    showApp(true);
+    return openPanel('users');
+  }).catch(function (err) { setMessage(err.message); });
+});
+
+document.getElementById('logout').addEventListener('click', function () {
+  const current = token();
+  sessionStorage.removeItem('hbbs_token');
+  showApp(false);
+  if (current) call('POST', '/api/logout', {}).catch(function () {});
+});
+
+app.querySelector('nav').addEventListener('click', function (event) {
+  const name = event.target.getAttribute('data-panel');
+  if (name) openPanel(name).catch(function (err) { setMessage(err.message); });
+});
+
+function openPanel(name) {
+  setMessage('');
+  panel.textContent = '';
+  if (name === 'users') return renderUsers();
+  if (name === 'user-groups') return renderUserGroups();
+  if (name === 'devices') return renderDevices();
+  if (name === 'device-groups') return renderDeviceGroups();
+  return renderBooks();
+}
+
+function renderUsers() {
+  panel.textContent = '';
+  return call('GET', '/api/console/users').then(function (data) {
+    const table = h('table');
+    table.appendChild(h('tr', {}, [
+      h('th', { text: 'Username' }), h('th', { text: 'Display name' }),
+      h('th', { text: 'Admin' }), h('th', { text: 'Status' })
+    ]));
+    (data.data || []).forEach(function (user) {
+      const status = h('button', { type: 'button', text: user.status === 0 ? 'Enable' : 'Disable' });
+      status.addEventListener('click', function () {
+        call('POST', '/api/console/users/' + encodeURIComponent(user.name) + '/status', {
+          status: user.status === 0 ? 1 : 0
+        }).then(function () { return renderUsers(); }).catch(function (err) { setMessage(err.message); });
+      });
+      table.appendChild(h('tr', {}, [
+        h('td', { text: user.name }), h('td', { text: user.display_name || '' }),
+        h('td', { text: user.is_admin ? 'yes' : 'no' }), h('td', {}, [status])
+      ]));
+    });
+    const form = h('form');
+    const username = h('input', { id: 'new-user', required: 'required' });
+    const password = h('input', { id: 'new-password', type: 'password', required: 'required' });
+    const display = h('input', { id: 'new-display' });
+    const adminBox = h('input', { id: 'new-admin', type: 'checkbox' });
+    form.appendChild(h('label', { for: 'new-user', text: 'Username' }));
+    form.appendChild(username);
+    form.appendChild(h('label', { for: 'new-password', text: 'Password' }));
+    form.appendChild(password);
+    form.appendChild(h('label', { for: 'new-display', text: 'Display name' }));
+    form.appendChild(display);
+    form.appendChild(h('label', { for: 'new-admin', text: 'Admin' }));
+    form.appendChild(adminBox);
+    form.appendChild(h('button', { type: 'submit', text: 'Add user' }));
+    form.addEventListener('submit', function (event) {
+      event.preventDefault();
+      call('POST', '/api/console/users', {
+        username: username.value, password: password.value,
+        display_name: display.value, is_admin: adminBox.checked
+      }).then(function () { return renderUsers(); }).catch(function (err) { setMessage(err.message); });
+    });
+    const passwordForm = h('form');
+    const who = h('input', { id: 'pw-user', required: 'required' });
+    const next = h('input', { id: 'pw-value', type: 'password', required: 'required' });
+    passwordForm.appendChild(h('label', { for: 'pw-user', text: 'Set password for' }));
+    passwordForm.appendChild(who);
+    passwordForm.appendChild(h('label', { for: 'pw-value', text: 'New password' }));
+    passwordForm.appendChild(next);
+    passwordForm.appendChild(h('button', { type: 'submit', text: 'Set password' }));
+    passwordForm.addEventListener('submit', function (event) {
+      event.preventDefault();
+      call('POST', '/api/console/users/' + encodeURIComponent(who.value.trim()) + '/password', {
+        password: next.value
+      }).then(function () { next.value = ''; setMessage('Password updated'); })
+        .catch(function (err) { setMessage(err.message); });
+    });
+    panel.appendChild(table);
+    panel.appendChild(form);
+    panel.appendChild(passwordForm);
+  });
+}
+
+function renderUserGroups() {
+  panel.textContent = '';
+  return call('GET', '/api/console/user-groups').then(function (data) {
+    (data.data || []).forEach(function (group) { panel.appendChild(userGroupCard(group)); });
+    const form = h('form');
+    const name = h('input', { id: 'ug-name', required: 'required' });
+    const note = h('input', { id: 'ug-note' });
+    form.appendChild(h('label', { for: 'ug-name', text: 'New user group' }));
+    form.appendChild(name);
+    form.appendChild(h('label', { for: 'ug-note', text: 'Note' }));
+    form.appendChild(note);
+    form.appendChild(h('button', { type: 'submit', text: 'Add user group' }));
+    form.addEventListener('submit', function (event) {
+      event.preventDefault();
+      call('POST', '/api/console/user-groups', { name: name.value, note: note.value })
+        .then(function () { return renderUserGroups(); }).catch(function (err) { setMessage(err.message); });
+    });
+    panel.appendChild(form);
+  });
+}
+
+function userGroupCard(group) {
+  const card = h('div', { class: 'card' });
+  card.appendChild(h('strong', { text: group.name }));
+  card.appendChild(h('p', { text: 'Members: ' + (group.members || []).join(', ') }));
+  const note = h('input', { value: group.note || '' });
+  const fromGroups = h('input', { value: namesOf(group.accessed_from, 0) });
+  const fromUsers = h('input', { value: namesOf(group.accessed_from, 2) });
+  const toGroups = h('input', { value: namesOf(group.access_to, 0) });
+  const toDevices = h('input', { value: namesOf(group.access_to, 1) });
+  const member = h('input');
+  card.appendChild(h('label', { text: 'Note' }));
+  card.appendChild(note);
+  card.appendChild(h('label', { text: 'User groups who can access these users' }));
+  card.appendChild(fromGroups);
+  card.appendChild(h('label', { text: 'Users who can access these users' }));
+  card.appendChild(fromUsers);
+  card.appendChild(h('label', { text: 'User groups this group can access' }));
+  card.appendChild(toGroups);
+  card.appendChild(h('label', { text: 'Device groups this group can access' }));
+  card.appendChild(toDevices);
+  const save = h('button', { type: 'button', text: 'Save access' });
+  save.addEventListener('click', function () {
+    call('PUT', '/api/console/user-groups/' + encodeURIComponent(group.name), {
+      note: note.value,
+      accessed_from: grantsFrom(fromGroups, 0).concat(grantsFrom(fromUsers, 2)),
+      access_to: grantsFrom(toGroups, 0).concat(grantsFrom(toDevices, 1))
+    }).then(function () { return renderUserGroups(); }).catch(function (err) { setMessage(err.message); });
+  });
+  card.appendChild(save);
+  card.appendChild(h('label', { text: 'Add member' }));
+  card.appendChild(member);
+  const add = h('button', { type: 'button', text: 'Add member' });
+  add.addEventListener('click', function () {
+    call('POST', '/api/console/user-groups/' + encodeURIComponent(group.name) + '/members', {
+      username: member.value.trim()
+    }).then(function () { return renderUserGroups(); }).catch(function (err) { setMessage(err.message); });
+  });
+  card.appendChild(add);
+  const remove = h('button', { type: 'button', text: 'Remove member' });
+  remove.addEventListener('click', function () {
+    call('DELETE', '/api/console/user-groups/' + encodeURIComponent(group.name) + '/members/' + encodeURIComponent(member.value.trim()))
+      .then(function () { return renderUserGroups(); }).catch(function (err) { setMessage(err.message); });
+  });
+  card.appendChild(remove);
+  const del = h('button', { type: 'button', text: 'Delete group' });
+  del.addEventListener('click', function () {
+    call('DELETE', '/api/console/user-groups/' + encodeURIComponent(group.name))
+      .then(function () { return renderUserGroups(); }).catch(function (err) { setMessage(err.message); });
+  });
+  card.appendChild(del);
+  return card;
+}
+
+function renderDevices() {
+  panel.textContent = '';
+  return Promise.all([
+    call('GET', '/api/console/devices'),
+    call('GET', '/api/console/device-groups')
+  ]).then(function (results) {
+    const table = h('table');
+    table.appendChild(h('tr', {}, [
+      h('th', { text: 'ID' }), h('th', { text: 'Name' }), h('th', { text: 'User' }),
+      h('th', { text: 'Device group' }), h('th', { text: 'Enabled' })
+    ]));
+    (results[0].data || []).forEach(function (device) {
+      table.appendChild(h('tr', {}, [
+        h('td', { text: device.id }), h('td', { text: device.device_name || '' }),
+        h('td', { text: device.user }), h('td', { text: device.device_group_name || '' }),
+        h('td', { text: device.enabled ? 'yes' : 'no' })
+      ]));
+    });
+    const form = h('form');
+    const id = h('input', { id: 'dev-id', required: 'required' });
+    const user = h('input', { id: 'dev-user' });
+    const group = h('select', { id: 'dev-group' });
+    group.appendChild(h('option', { value: '', text: 'Leave group unchanged' }));
+    group.appendChild(h('option', { value: '-', text: 'Remove from group' }));
+    (results[1].data || []).forEach(function (item) {
+      group.appendChild(h('option', { value: item.name, text: item.name }));
+    });
+    const note = h('input', { id: 'dev-note' });
+    const enabled = h('select', { id: 'dev-enabled' });
+    enabled.appendChild(h('option', { value: '', text: 'Leave enabled unchanged' }));
+    enabled.appendChild(h('option', { value: '1', text: 'Enabled' }));
+    enabled.appendChild(h('option', { value: '0', text: 'Disabled' }));
+    form.appendChild(h('label', { for: 'dev-id', text: 'Device ID' }));
+    form.appendChild(id);
+    form.appendChild(h('label', { for: 'dev-user', text: 'Assign to user (blank leaves the user)' }));
+    form.appendChild(user);
+    form.appendChild(h('label', { for: 'dev-group', text: 'Device group' }));
+    form.appendChild(group);
+    form.appendChild(h('label', { for: 'dev-note', text: 'Note (blank clears it when you save)' }));
+    form.appendChild(note);
+    form.appendChild(h('label', { for: 'dev-enabled', text: 'Enabled' }));
+    form.appendChild(enabled);
+    form.appendChild(h('button', { type: 'submit', text: 'Save device' }));
+    form.addEventListener('submit', function (event) {
+      event.preventDefault();
+      const body = { note: note.value };
+      if (user.value.trim()) body.user = user.value.trim();
+      if (group.value === '-') body.device_group = '';
+      else if (group.value) body.device_group = group.value;
+      if (enabled.value === '1') body.enabled = true;
+      if (enabled.value === '0') body.enabled = false;
+      call('POST', '/api/console/devices/' + encodeURIComponent(id.value.trim()) + '/assign', body)
+        .then(function () { return renderDevices(); }).catch(function (err) { setMessage(err.message); });
+    });
+    panel.appendChild(table);
+    panel.appendChild(form);
+  });
+}
+
+function renderDeviceGroups() {
+  panel.textContent = '';
+  return call('GET', '/api/console/device-groups').then(function (data) {
+    (data.data || []).forEach(function (group) {
+      const card = h('div', { class: 'card' });
+      card.appendChild(h('strong', { text: group.name }));
+      const note = h('input', { value: group.note || '' });
+      const fromGroups = h('input', { value: namesOf(group.accessed_from, 0) });
+      const fromUsers = h('input', { value: namesOf(group.accessed_from, 2) });
+      card.appendChild(h('label', { text: 'Note' }));
+      card.appendChild(note);
+      card.appendChild(h('label', { text: 'User groups who can access' }));
+      card.appendChild(fromGroups);
+      card.appendChild(h('label', { text: 'Users who can access' }));
+      card.appendChild(fromUsers);
+      const save = h('button', { type: 'button', text: 'Save access' });
+      save.addEventListener('click', function () {
+        call('PUT', '/api/console/device-groups/' + encodeURIComponent(group.name), {
+          note: note.value,
+          accessed_from: grantsFrom(fromGroups, 0).concat(grantsFrom(fromUsers, 2))
+        }).then(function () { return renderDeviceGroups(); }).catch(function (err) { setMessage(err.message); });
+      });
+      card.appendChild(save);
+      const del = h('button', { type: 'button', text: 'Delete group' });
+      del.addEventListener('click', function () {
+        call('DELETE', '/api/console/device-groups/' + encodeURIComponent(group.name))
+          .then(function () { return renderDeviceGroups(); }).catch(function (err) { setMessage(err.message); });
+      });
+      card.appendChild(del);
+      panel.appendChild(card);
+    });
+    const form = h('form');
+    const name = h('input', { id: 'dg-name', required: 'required' });
+    const note = h('input', { id: 'dg-note' });
+    form.appendChild(h('label', { for: 'dg-name', text: 'New device group' }));
+    form.appendChild(name);
+    form.appendChild(h('label', { for: 'dg-note', text: 'Note' }));
+    form.appendChild(note);
+    form.appendChild(h('button', { type: 'submit', text: 'Add device group' }));
+    form.addEventListener('submit', function (event) {
+      event.preventDefault();
+      call('POST', '/api/console/device-groups', { name: name.value, note: note.value })
+        .then(function () { return renderDeviceGroups(); }).catch(function (err) { setMessage(err.message); });
+    });
+    panel.appendChild(form);
+  });
+}
+
+function renderBooks() {
+  panel.textContent = '';
+  return call('POST', '/api/ab/shared/profiles?current=1&pageSize=100').then(function (data) {
+    const table = h('table');
+    table.appendChild(h('tr', {}, [
+      h('th', { text: 'Name' }), h('th', { text: 'Owner' }), h('th', { text: 'Your access' })
+    ]));
+    (data.data || []).forEach(function (book) {
+      const open = h('button', { type: 'button', text: 'Rules' });
+      open.addEventListener('click', function () { showRules(book); });
+      table.appendChild(h('tr', {}, [
+        h('td', { text: book.name }), h('td', { text: book.owner || '' }),
+        h('td', {}, [h('span', { text: String(book.rule) + ' ' }), open])
+      ]));
+    });
+    const form = h('form');
+    const name = h('input', { id: 'ab-name', required: 'required' });
+    const note = h('input', { id: 'ab-note' });
+    const password = h('input', { id: 'ab-password', type: 'password' });
+    form.appendChild(h('label', { for: 'ab-name', text: 'New shared address book' }));
+    form.appendChild(name);
+    form.appendChild(h('label', { for: 'ab-note', text: 'Note' }));
+    form.appendChild(note);
+    form.appendChild(h('label', { for: 'ab-password', text: 'Book password' }));
+    form.appendChild(password);
+    form.appendChild(h('button', { type: 'submit', text: 'Add address book' }));
+    form.addEventListener('submit', function (event) {
+      event.preventDefault();
+      call('POST', '/api/ab/shared', { name: name.value, note: note.value, password: password.value })
+        .then(function () { return renderBooks(); }).catch(function (err) { setMessage(err.message); });
+    });
+    panel.appendChild(h('p', { class: 'hint', text: 'The signed-in admin owns a book created here. Rules let other users and groups read or edit it. Personal address books stay private.' }));
+    panel.appendChild(table);
+    panel.appendChild(form);
+    panel.appendChild(h('div', { id: 'rules' }));
+  });
+}
+
+function showRules(book) {
+  const box = document.getElementById('rules');
+  box.textContent = '';
+  call('GET', '/api/ab/shared/' + encodeURIComponent(book.guid) + '/rules').then(function (data) {
+    box.appendChild(h('h2', { text: book.name }));
+    (data.data || []).forEach(function (rule) {
+      const line = h('p');
+      const who = rule.user || rule.group || rule.type;
+      line.appendChild(h('span', { text: rule.type + ' ' + who + ' ' + rule.permission + ' ' }));
+      const del = h('button', { type: 'button', text: 'Remove' });
+      del.addEventListener('click', function () {
+        call('DELETE', '/api/ab/rules/' + encodeURIComponent(rule.guid))
+          .then(function () { showRules(book); }).catch(function (err) { setMessage(err.message); });
+      });
+      line.appendChild(del);
+      box.appendChild(line);
+    });
+    const form = h('form');
+    const type = h('select');
+    ['user', 'group', 'everyone'].forEach(function (item) {
+      type.appendChild(h('option', { value: item, text: item }));
+    });
+    const target = h('input');
+    const permission = h('select');
+    [['ro', 'read'], ['rw', 'read and write'], ['full', 'full control']].forEach(function (item) {
+      permission.appendChild(h('option', { value: item[0], text: item[1] }));
+    });
+    form.appendChild(type);
+    form.appendChild(target);
+    form.appendChild(permission);
+    form.appendChild(h('button', { type: 'submit', text: 'Add rule' }));
+    form.addEventListener('submit', function (event) {
+      event.preventDefault();
+      const body = { type: type.value, permission: permission.value };
+      if (type.value === 'user') body.user = target.value.trim();
+      if (type.value === 'group') body.group = target.value.trim();
+      call('POST', '/api/ab/shared/' + encodeURIComponent(book.guid) + '/rules', body)
+        .then(function () { showRules(book); }).catch(function (err) { setMessage(err.message); });
+    });
+    box.appendChild(form);
+    const removeBook = h('button', { type: 'button', text: 'Delete address book' });
+    removeBook.addEventListener('click', function () {
+      call('DELETE', '/api/ab/shared/' + encodeURIComponent(book.guid))
+        .then(function () { return renderBooks(); }).catch(function (err) { setMessage(err.message); });
+    });
+    box.appendChild(removeBook);
+  }).catch(function (err) { setMessage(err.message); });
+}
+
+if (token()) {
+  call('GET', '/api/console/users').then(function () {
+    showApp(true);
+    return openPanel('users');
+  }).catch(function () {
+    sessionStorage.removeItem('hbbs_token');
+    showApp(false);
+  });
+}
+</script>
+</body>
+</html>
