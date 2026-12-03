@@ -180,11 +180,18 @@ fn device_info_json(device_info: &Option<Value>, username: &str) -> String {
 #[derive(Deserialize)]
 pub struct Credentials {
     pub username: String,
+    #[serde(default)]
     pub password: String,
     pub id: Option<String>,
     pub uuid: Option<String>,
     #[serde(default, rename = "deviceInfo")]
     pub device_info: Option<Value>,
+    #[serde(default)]
+    pub secret: String,
+    #[serde(default, rename = "tfaCode")]
+    pub tfa_code: String,
+    #[serde(default, rename = "verificationCode")]
+    pub verification_code: String,
 }
 
 pub async fn health() -> Json<Value> {
@@ -265,6 +272,9 @@ pub async fn login(
     headers: HeaderMap,
     Json(body): Json<Credentials>,
 ) -> Response {
+    if !body.secret.is_empty() {
+        return crate::second_factor::complete(state, addr, headers, body).await;
+    }
     if body.username.is_empty() || body.password.is_empty() {
         return json_error(StatusCode::BAD_REQUEST, BAD_LOGIN);
     }
@@ -307,7 +317,10 @@ pub async fn login(
     if let Err(err) = state.inner().db.clear_login_failures(&limit_key) {
         log::error!("clear login failures: {err}");
     }
-    issue_session(&state, user.id, &body)
+    match crate::second_factor::begin(&state, &user).await {
+        crate::second_factor::Begin::Session => issue_session(&state, user.id, &body),
+        crate::second_factor::Begin::Response(response) => response,
+    }
 }
 
 fn check_limit(state: &AppState, key: &str) -> Result<(), Response> {
@@ -324,7 +337,7 @@ fn check_limit(state: &AppState, key: &str) -> Result<(), Response> {
     }
 }
 
-fn issue_session(state: &AppState, user_id: i64, body: &Credentials) -> Response {
+pub(crate) fn issue_session(state: &AppState, user_id: i64, body: &Credentials) -> Response {
     let id_owned;
     let uuid_owned;
     let info_owned;

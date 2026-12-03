@@ -210,6 +210,21 @@ Records are kept for 180 days unless the console sets another number. 0 keeps th
 3. If the client asks for a note at the end, save one. The row should show that note.
 4. Turn the API off during a connection and start it again within a minute. The client retries, and the row should still appear once.
 
+## Authenticator and email
+
+After a correct password, an account with an authenticator gets `type: email_check` and `tfa_type: tfa_check`. The client sends the 6-digit code back with the `secret` from that response and no password. The code is valid for the current 30-second step and one step either side. A wrong code can be tried again until the limit of 8 failures in 15 minutes. The secret works once.
+
+Email is used only when that account has no authenticator and an admin turned on "Require email code". The server mails a 6-digit code if the Sign-in page has a mail server. Without one, that login is refused rather than skipping the check. `tls: none` sends the code in cleartext and is there for a mail server you run yourself. The mail password is stored in the database and is not shown again; leaving the password blank keeps the saved one.
+
+The console is admin-only, so an admin starts authenticator setup and sees the secret once. Confirming a code turns it on. Turning it off takes effect on the next login.
+
+### Manual test: authenticator and email
+
+1. Open Sign-in, choose Set up authenticator, and add the secret to an authenticator app. Enter the current code and confirm.
+2. Sign out of the client and sign in again. It should ask for the authenticator code, then show the device list.
+3. Enter a wrong code once. It should stay on the code prompt. The right code should then sign in.
+4. To use email instead, turn the authenticator off, save an email address, turn on Require email code, and save a mail server. The next sign-in should email a code and accept it.
+
 ## Milestones after this one
 
 Each of these should be its own change.
@@ -217,8 +232,8 @@ Each of these should be its own change.
 1. **Shared address books.** Done.
 2. **Web console.** Done.
 3. **Strategies.** Done.
-4. **Audit.** This change.
-5. **Account 2FA and email.** The login UI already handles `tfa_check`, `email_check`, and `verificationCode`. TOTP can be added on the account. Email needs SMTP that the operator configures; without it there is nothing to send.
+4. **Audit.** Done.
+5. **Account 2FA and email.** This change.
 6. **OIDC.** The client already calls `/api/login-options`, `/api/oidc/auth`, and `/api/oidc/auth-query`. LDAP is not a separate call in this client. A later password check can ask a directory and still return the same access token. That needs a real directory to test, so it is not part of the OIDC work.
 7. **Relays.** hbbs already takes several relays with `-r`. A console can store that list. This program should not start hbbr processes; that stays an operating-system or compose concern.
 

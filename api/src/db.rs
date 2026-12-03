@@ -184,6 +184,13 @@ impl Db {
             );
             CREATE INDEX IF NOT EXISTS audit_events_session ON audit_events(device_id, session_id);
             CREATE INDEX IF NOT EXISTS audit_events_created ON audit_events(created_at);
+            CREATE TABLE IF NOT EXISTS login_challenges (
+                secret_hash TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                code_hash TEXT NOT NULL DEFAULT '',
+                expires_at INTEGER NOT NULL
+            );
             ",
         )
         .map_err(|err| err.to_string())?;
@@ -546,6 +553,231 @@ impl Db {
             Err(err) => Err(err.to_string()),
         }
     }
+
+    pub(crate) fn factor(&self, user_id: i64) -> Result<Factor, String> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT totp_secret, totp_pending, email, email_login FROM users WHERE id = ?",
+            [user_id],
+            |row| {
+                Ok(Factor {
+                    totp_secret: row.get(0)?,
+                    totp_pending: row.get(1)?,
+                    email: row.get(2)?,
+                    email_login: row.get::<_, i64>(3)? != 0,
+                })
+            },
+        )
+        .optional()
+        .map_err(|err| err.to_string())?
+        .ok_or_else(|| "notfound: users".to_owned())
+    }
+
+    pub(crate) fn set_totp_pending(&self, user_id: i64, pending: &str) -> Result<(), String> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE users SET totp_pending = ? WHERE id = ?",
+            params![pending, user_id],
+        )
+        .map_err(|err| err.to_string())?;
+        Ok(())
+    }
+
+    pub(crate) fn confirm_totp(&self, user_id: i64) -> Result<bool, String> {
+        let conn = self.lock()?;
+        let changed = conn
+            .execute(
+                "UPDATE users SET totp_secret = totp_pending, totp_pending = ''
+                 WHERE id = ? AND totp_pending != ''",
+                [user_id],
+            )
+            .map_err(|err| err.to_string())?;
+        Ok(changed > 0)
+    }
+
+    pub(crate) fn clear_totp(&self, user_id: i64) -> Result<(), String> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE users SET totp_secret = '', totp_pending = '' WHERE id = ?",
+            [user_id],
+        )
+        .map_err(|err| err.to_string())?;
+        Ok(())
+    }
+
+    pub(crate) fn set_email(&self, user_id: i64, email: &str, email_login: bool) -> Result<(), String> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE users SET email = ?, email_login = ? WHERE id = ?",
+            params![email, if email_login { 1 } else { 0 }, user_id],
+        )
+        .map_err(|err| err.to_string())?;
+        Ok(())
+    }
+
+    pub(crate) fn sign_in_users(&self) -> Result<Vec<SignInUser>, String> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT username, email, email_login, CASE WHEN totp_secret = '' THEN 0 ELSE 1 END
+                 FROM users ORDER BY username COLLATE NOCASE",
+            )
+            .map_err(|err| err.to_string())?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(SignInUser {
+                    username: row.get(0)?,
+                    email: row.get(1)?,
+                    email_login: row.get::<_, i64>(2)? != 0,
+                    totp: row.get::<_, i64>(3)? != 0,
+                })
+            })
+            .map_err(|err| err.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|err| err.to_string())
+    }
+
+    pub(crate) fn smtp(&self) -> Result<SmtpSettings, String> {
+        let conn = self.lock()?;
+        Ok(SmtpSettings {
+            host: setting(&conn, "smtp_host")?,
+            port: setting(&conn, "smtp_port")?.parse().unwrap_or(587),
+            username: setting(&conn, "smtp_username")?,
+            password: setting(&conn, "smtp_password")?,
+            from: setting(&conn, "smtp_from")?,
+            tls: {
+                let value = setting(&conn, "smtp_tls")?;
+                if value.is_empty() {
+                    "starttls".to_owned()
+                } else {
+                    value
+                }
+            },
+        })
+    }
+
+    pub(crate) fn set_smtp(&self, settings: &SmtpSettings, keep_password: bool) -> Result<(), String> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(|err| err.to_string())?;
+        put_setting(&tx, "smtp_host", &settings.host)?;
+        put_setting(&tx, "smtp_port", &settings.port.to_string())?;
+        put_setting(&tx, "smtp_username", &settings.username)?;
+        if !keep_password {
+            put_setting(&tx, "smtp_password", &settings.password)?;
+        }
+        put_setting(&tx, "smtp_from", &settings.from)?;
+        put_setting(&tx, "smtp_tls", &settings.tls)?;
+        tx.commit().map_err(|err| err.to_string())
+    }
+
+    pub(crate) fn insert_challenge(
+        &self,
+        secret_hash: &str,
+        user_id: i64,
+        kind: &str,
+        code_hash: &str,
+        expires_at: i64,
+        now: i64,
+    ) -> Result<(), String> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(|err| err.to_string())?;
+        tx.execute(
+            "DELETE FROM login_challenges WHERE user_id = ? OR expires_at < ?",
+            params![user_id, now],
+        )
+        .map_err(|err| err.to_string())?;
+        tx.execute(
+            "INSERT INTO login_challenges (secret_hash, user_id, kind, code_hash, expires_at)
+             VALUES (?, ?, ?, ?, ?)",
+            params![secret_hash, user_id, kind, code_hash, expires_at],
+        )
+        .map_err(|err| err.to_string())?;
+        tx.commit().map_err(|err| err.to_string())
+    }
+
+    pub(crate) fn challenge(&self, secret_hash: &str) -> Result<Option<Challenge>, String> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT c.user_id, u.username, u.status, c.kind, c.code_hash, c.expires_at
+             FROM login_challenges c JOIN users u ON u.id = c.user_id
+             WHERE c.secret_hash = ?",
+            [secret_hash],
+            |row| {
+                Ok(Challenge {
+                    user_id: row.get(0)?,
+                    username: row.get(1)?,
+                    status: row.get(2)?,
+                    kind: row.get(3)?,
+                    code_hash: row.get(4)?,
+                    expires_at: row.get(5)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|err| err.to_string())
+    }
+
+    pub(crate) fn delete_challenge(&self, secret_hash: &str) -> Result<(), String> {
+        let conn = self.lock()?;
+        conn.execute(
+            "DELETE FROM login_challenges WHERE secret_hash = ?",
+            [secret_hash],
+        )
+        .map_err(|err| err.to_string())?;
+        Ok(())
+    }
+}
+
+pub(crate) struct Factor {
+    pub totp_secret: String,
+    pub totp_pending: String,
+    pub email: String,
+    pub email_login: bool,
+}
+
+pub(crate) struct SignInUser {
+    pub username: String,
+    pub email: String,
+    pub email_login: bool,
+    pub totp: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct SmtpSettings {
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub password: String,
+    pub from: String,
+    pub tls: String,
+}
+
+pub(crate) struct Challenge {
+    pub user_id: i64,
+    pub username: String,
+    pub status: i64,
+    pub kind: String,
+    pub code_hash: String,
+    pub expires_at: i64,
+}
+
+fn setting(conn: &Connection, key: &str) -> Result<String, String> {
+    conn.query_row("SELECT value FROM settings WHERE key = ?", [key], |row| {
+        row.get(0)
+    })
+    .optional()
+    .map_err(|err| err.to_string())
+    .map(|value| value.unwrap_or_default())
+}
+
+fn put_setting(conn: &Connection, key: &str, value: &str) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )
+    .map_err(|err| err.to_string())?;
+    Ok(())
 }
 
 fn ensure_columns(conn: &Connection) -> Result<(), String> {
@@ -560,6 +792,10 @@ fn ensure_columns(conn: &Connection) -> Result<(), String> {
         "INTEGER NOT NULL DEFAULT 0",
     )?;
     add_column(conn, "users", "strategy_id", "INTEGER")?;
+    add_column(conn, "users", "totp_secret", "TEXT NOT NULL DEFAULT ''")?;
+    add_column(conn, "users", "totp_pending", "TEXT NOT NULL DEFAULT ''")?;
+    add_column(conn, "users", "email", "TEXT NOT NULL DEFAULT ''")?;
+    add_column(conn, "users", "email_login", "INTEGER NOT NULL DEFAULT 0")?;
     add_column(
         conn,
         "users",
