@@ -4,6 +4,10 @@
 //! (`/api/login`, `/api/currentUser`, `/api/peers`, `/api/ab`, heartbeat,
 //! sysinfo). Nothing here is taken from RustDesk Server Pro.
 
+mod ab;
+mod ab_cmd;
+mod ab_db;
+mod ab_http;
 mod db;
 mod http;
 mod password;
@@ -14,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::extract::DefaultBodyLimit;
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post, put};
 use axum::Router;
 
 use crate::password::PasswordChecker;
@@ -77,6 +81,24 @@ pub fn router(state: AppState) -> Router {
         .route("/api/heartbeat", post(http::heartbeat))
         .route("/api/sysinfo", post(http::sysinfo))
         .route("/api/ab", get(http::ab_get).post(http::ab_post))
+        .route("/api/ab/personal", post(ab_http::personal))
+        .route("/api/ab/settings", post(ab_http::settings))
+        .route("/api/ab/shared/profiles", post(ab_http::shared_profiles))
+        .route("/api/ab/peers", post(ab_http::peers))
+        .route("/api/ab/tags/:guid", post(ab_http::tags))
+        .route("/api/ab/peer/add/:guid", post(ab_http::peer_add))
+        .route("/api/ab/peer/update/:guid", put(ab_http::peer_update))
+        .route("/api/ab/peer/:guid", delete(ab_http::peer_delete))
+        .route("/api/ab/tag/add/:guid", post(ab_http::tag_add))
+        .route("/api/ab/tag/rename/:guid", put(ab_http::tag_rename))
+        .route("/api/ab/tag/update/:guid", put(ab_http::tag_update))
+        .route("/api/ab/tag/:guid", delete(ab_http::tag_delete))
+        .route("/api/ab/shared", post(ab_http::shared_add))
+        .route("/api/ab/shared/:guid/rules", get(ab_http::rules_list).post(ab_http::rule_add))
+        .route("/api/ab/shared/:guid", put(ab_http::shared_update).delete(ab_http::shared_delete))
+        .route("/api/ab/rules/:guid", put(ab_http::rule_update).delete(ab_http::rule_delete))
+        .route("/api/user-groups", post(ab_http::group_add))
+        .route("/api/user-groups/:name/members", post(ab_http::group_member))
         .route("/api/account-trust/token", post(http::trust_token))
         .route("/api/account-trust/verify", post(http::trust_verify))
         .route("/api/account-trust/setting", post(http::trust_setting))
@@ -129,6 +151,7 @@ pub fn add_user(data_dir: &Path, username: &str, password: &str, admin: bool) ->
     Ok(())
 }
 
+pub use ab_cmd::{ab_command, group_command};
 pub use http::sign_for_test;
 pub use password::production_params;
 pub use trust::{issue as issue_trust_token, open as open_trust_token, Claims};
