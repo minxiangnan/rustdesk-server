@@ -1100,6 +1100,170 @@ async fn console_grants_one_device_and_hides_the_rest() {
     assert!(html.contains("/api/ab/shared"));
 }
 
+#[tokio::test]
+async fn device_strategy_replaces_user_and_group_and_is_sent_once() {
+    let api = spawn(true).await;
+    let alice = register(&api, "alice", "password-1", "111", "uuid-alice").await;
+    let alice: Value = alice.json().await.unwrap();
+    let token = token_of(&alice);
+
+    let blocked = authed(
+        &api,
+        "POST",
+        "/api/console/strategies",
+        &token,
+        Some(json!({"name": "Bad", "options": {"relay-server": "evil.example"}})),
+    )
+    .await;
+    assert_eq!(blocked.status(), 400);
+    let blocked: Value = blocked.json().await.unwrap();
+    assert_eq!(blocked["error"], "That option cannot be set from a strategy");
+    let trust = authed(
+        &api,
+        "POST",
+        "/api/console/strategies",
+        &token,
+        Some(json!({"name": "Bad", "options": {"enable-account-trust": "N"}})),
+    )
+    .await;
+    assert_eq!(trust.status(), 400);
+
+    let created = authed(
+        &api,
+        "POST",
+        "/api/console/strategies",
+        &token,
+        Some(json!({"name": "User policy", "options": {"approve-mode": "password"}})),
+    )
+    .await;
+    assert_eq!(created.status(), 200);
+    let assigned = authed(
+        &api,
+        "POST",
+        "/api/console/users/alice/strategy",
+        &token,
+        Some(json!({"strategy": "User policy"})),
+    )
+    .await;
+    assert_eq!(assigned.status(), 200);
+
+    let first = client()
+        .post(format!("{}/api/heartbeat", api.base))
+        .json(&json!({"id": "111", "uuid": "uuid-alice", "modified_at": 0, "ver": 1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), 200);
+    let first: Value = first.json().await.unwrap();
+    assert_eq!(first["strategy"]["config_options"]["approve-mode"], "password");
+    assert!(first["strategy"]["config_options"].get("enable-audio").is_none());
+    let stamp = first["modified_at"].as_i64().unwrap();
+    assert!(stamp > 0);
+
+    let again = client()
+        .post(format!("{}/api/heartbeat", api.base))
+        .json(&json!({"id": "111", "uuid": "uuid-alice", "modified_at": stamp}))
+        .send()
+        .await
+        .unwrap();
+    let again: Value = again.json().await.unwrap();
+    assert!(again.get("strategy").is_none());
+
+    let device_policy = authed(
+        &api,
+        "POST",
+        "/api/console/strategies",
+        &token,
+        Some(json!({"name": "Device policy", "options": {"enable-audio": "N"}})),
+    )
+    .await;
+    assert_eq!(device_policy.status(), 200);
+    let on_device = authed(
+        &api,
+        "POST",
+        "/api/console/devices/111/strategy",
+        &token,
+        Some(json!({"strategy": "Device policy"})),
+    )
+    .await;
+    assert_eq!(on_device.status(), 200);
+    let device = client()
+        .post(format!("{}/api/heartbeat", api.base))
+        .json(&json!({"id": "111", "uuid": "uuid-alice", "modified_at": stamp}))
+        .send()
+        .await
+        .unwrap();
+    let device: Value = device.json().await.unwrap();
+    assert_eq!(device["strategy"]["config_options"]["enable-audio"], "N");
+    assert!(device["strategy"]["config_options"].get("approve-mode").is_none());
+
+    let cleared = authed(
+        &api,
+        "POST",
+        "/api/console/devices/111/strategy",
+        &token,
+        Some(json!({"strategy": ""})),
+    )
+    .await;
+    assert_eq!(cleared.status(), 200);
+    authed(
+        &api,
+        "POST",
+        "/api/console/users/alice/strategy",
+        &token,
+        Some(json!({"strategy": ""})),
+    )
+    .await;
+    let group = authed(
+        &api,
+        "POST",
+        "/api/console/device-groups",
+        &token,
+        Some(json!({"name": "Servers"})),
+    )
+    .await;
+    assert_eq!(group.status(), 200);
+    let grouped = authed(
+        &api,
+        "POST",
+        "/api/console/devices/111/assign",
+        &token,
+        Some(json!({"device_group": "Servers"})),
+    )
+    .await;
+    assert_eq!(grouped.status(), 200);
+    let lab = authed(
+        &api,
+        "POST",
+        "/api/console/strategies",
+        &token,
+        Some(json!({"name": "Lab", "options": {"enable-clipboard": "N"}})),
+    )
+    .await;
+    assert_eq!(lab.status(), 200);
+    let on_group = authed(
+        &api,
+        "POST",
+        "/api/console/device-groups/Servers/strategy",
+        &token,
+        Some(json!({"strategy": "Lab"})),
+    )
+    .await;
+    assert_eq!(on_group.status(), 200);
+    let from_group = client()
+        .post(format!("{}/api/heartbeat", api.base))
+        .json(&json!({"id": "111", "uuid": "uuid-alice", "modified_at": stamp}))
+        .send()
+        .await
+        .unwrap();
+    let from_group: Value = from_group.json().await.unwrap();
+    assert_eq!(
+        from_group["strategy"]["config_options"]["enable-clipboard"],
+        "N"
+    );
+    assert!(from_group["strategy"]["config_options"].get("enable-audio").is_none());
+}
+
 impl TestApi {
     fn state_password_hash(&self, username: &str) -> String {
         let path = self.dir.path().join("hbbs-api.sqlite3");

@@ -551,13 +551,31 @@ fn directory_error(err: String) -> Response {
 pub(crate) struct IdBody {
     id: String,
     uuid: String,
+    #[serde(default)]
+    modified_at: Option<i64>,
 }
 
 pub async fn heartbeat(State(state): State<AppState>, Json(body): Json<IdBody>) -> Response {
     if let Err(err) = state.inner().db.touch(&body.id, &body.uuid, now()) {
         log::error!("heartbeat failed: {err}");
     }
-    Json(json!({})).into_response()
+    let effective = match state.inner().db.effective_strategy(&body.id, &body.uuid) {
+        Ok(effective) => effective,
+        Err(err) => {
+            log::error!("strategy lookup failed: {err}");
+            return Json(json!({})).into_response();
+        }
+    };
+    let client_stamp = body.modified_at.unwrap_or(0);
+    match effective {
+        Some(item) if item.stamp != client_stamp => Json(json!({
+            "strategy": {"config_options": item.options},
+            "modified_at": item.stamp
+        }))
+        .into_response(),
+        None if client_stamp != 0 => Json(json!({"modified_at": 0})).into_response(),
+        _ => Json(json!({})).into_response(),
+    }
 }
 
 pub async fn sysinfo(State(state): State<AppState>, body: String) -> Response {
