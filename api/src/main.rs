@@ -40,6 +40,11 @@ fn run() -> Result<(), String> {
     if !args.is_empty() {
         return Err(format!("unknown arguments: {}", args.join(" ")));
     }
+    hbbs_api::bootstrap_admin(
+        &data_dir,
+        &env::var("HBBS_API_ADMIN_USER").unwrap_or_default(),
+        &env::var("HBBS_API_ADMIN_PASSWORD").unwrap_or_default(),
+    )?;
     let config = hbbs_api::ServeConfig {
         data_dir,
         listen,
@@ -136,6 +141,8 @@ hbbs-api [--data-dir DIR] [--listen ADDR]
 
   HBBS_API_ALLOW_REGISTER=1   allow /api/register after the first user
   HBBS_API_TRUST_PROXY=1      rate-limit using X-Forwarded-For
+  HBBS_API_ADMIN_USER         create this admin on startup if the user is missing
+  HBBS_API_ADMIN_PASSWORD     password for that new admin; an existing user is kept
 
 hbbs-api user add --name NAME [--admin] [--data-dir DIR] [--password-file PATH]
 

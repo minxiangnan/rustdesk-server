@@ -4,6 +4,41 @@ This is a clean-room account service for the open-source RustDesk client. RustDe
 
 `hbbs` and `hbbr` stay the ID and relay servers. `hbbs-api` is a separate program. It does not replace them.
 
+## 快速开始
+
+登录就是用户名和密码。OIDC 可以以后再配，家里用不到。
+
+1. 复制环境文件，只在 `.env` 里写密码。这个文件已被 git 忽略，不要把真实密码提交进仓库。
+
+```bash
+cp .env.example .env
+```
+
+`.env` 里至少有这几项。`HBBS_API_ADMIN_PASSWORD` 在示例里是空的，填一个至少 8 位的密码：
+
+```
+DATABASE_URL=sqlite://./db_v2.sqlite3
+RELAY_HOST=your-name.example.net
+HBBS_API_ADMIN_USER=minxiangnan
+HBBS_API_ADMIN_PASSWORD=
+```
+
+2. 启动。第一次启动时，如果这个用户还不存在，会用 Argon2id 建成管理员。用户已经存在时不会改他的密码，日志里只出现用户名。
+
+```bash
+docker compose -f docker-compose.account.yml up -d --build
+```
+
+3. 路由器转发 `21115/tcp`、`21116/tcp`、`21116/udp`、`21117/tcp`。不要把 `21114` 暴露到公网。Caddy 把 HTTPS 转到本机 API：
+
+```
+your-name.example.net {
+    reverse_proxy 127.0.0.1:21114
+}
+```
+
+4. 客户端填写 ID 服务器 `your-name.example.net`、Key（hbbs 数据目录里的 `id_ed25519.pub`）、API 服务器 `https://your-name.example.net`，然后用上面的用户名和密码登录。
+
 ## What this version does
 
 - Username and password accounts. The first account is the admin. There is no default password.
@@ -50,7 +85,9 @@ printf '%s' 'a-long-password' | hbbs-api --data-dir /var/lib/hbbs-api user add -
 
 `HBBS_API_PASSWORD` or `--password-file` also work. `HBBS_API_ALLOW_REGISTER=1` opens `/api/register` after the first user. Leave it unset on a home server and add people with the command above.
 
-Passwords are Argon2id (19 MiB, 2 iterations, 1 lane). Only the hash is stored. Eight wrong passwords for the same username from the same address, within 15 minutes, get `429` before another hash is computed. `HBBS_API_TRUST_PROXY=1` is required before `X-Forwarded-For` is trusted, and only the first address is used. Leave it off unless the reverse proxy overwrites that header.
+`HBBS_API_ADMIN_USER` and `HBBS_API_ADMIN_PASSWORD`, both set, create that admin on startup when the user is missing. An existing user's password is not changed. The log line names the user and not the password.
+
+Passwords are Argon2id (19 MiB, 2 iterations, 1 lane). Only the hash is stored. Eight wrong passwords for the same username from the same address, within 15 minutes, get `429` before another hash is computed. `HBBS_API_TRUST_PROXY=1` is required before `X-Forwarded-For` is trusted, and the right-most address, the one the proxy appended, is the one that is limited. Leave it off unless a reverse proxy appends that header.
 
 The trust seed is `account_trust.key` in the data directory, mode `0600` on Unix. `account_trust.pub` is the public half. Deleting the seed makes every client log in again so it can pin the new key.
 
