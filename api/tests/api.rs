@@ -1264,6 +1264,129 @@ async fn device_strategy_replaces_user_and_group_and_is_sent_once() {
     assert!(from_group["strategy"]["config_options"].get("enable-audio").is_none());
 }
 
+#[tokio::test]
+async fn audit_post_is_stored_once_and_a_note_can_be_added() {
+    let api = spawn(true).await;
+    let alice = register(&api, "alice", "password-1", "111", "uuid-alice").await;
+    let alice: Value = alice.json().await.unwrap();
+    let token = token_of(&alice);
+    let unknown = client()
+        .post(format!("{}/api/audit/conn", api.base))
+        .json(&json!({
+            "id": "999",
+            "uuid": "missing",
+            "nonce": "nonce-missing",
+            "session_id": 7,
+            "action": "new"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown.status(), 404);
+
+    let record = json!({
+        "id": "111",
+        "uuid": "uuid-alice",
+        "nonce": "nonce-open",
+        "session_id": 7,
+        "action": "new",
+        "ip": "127.0.0.1"
+    });
+    let posted = client()
+        .post(format!("{}/api/audit/conn", api.base))
+        .json(&record)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(posted.status(), 200);
+    assert!(posted.text().await.unwrap().trim().is_empty());
+    let again = client()
+        .post(format!("{}/api/audit/conn", api.base))
+        .json(&record)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(again.status(), 200);
+    assert!(again.text().await.unwrap().trim().is_empty());
+    let closed = client()
+        .post(format!("{}/api/audit/conn", api.base))
+        .json(&json!({
+            "id": "111",
+            "uuid": "uuid-alice",
+            "nonce": "nonce-close",
+            "session_id": 7,
+            "action": "close"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(closed.status(), 200);
+    let file = client()
+        .post(format!("{}/api/audit/file", api.base))
+        .json(&json!({
+            "id": "111",
+            "uuid": "uuid-alice",
+            "nonce": "nonce-file",
+            "peer_id": "222",
+            "type": 1
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(file.status(), 200);
+    let bad = client()
+        .post(format!("{}/api/audit/other", api.base))
+        .json(&json!({"id": "111", "uuid": "uuid-alice", "nonce": "nonce-other"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 400);
+
+    let guid = client()
+        .get(format!("{}/api/audit/conn/active?id=111&session_id=7&conn_type=0", api.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(guid.status(), 200);
+    let guid: String = guid.json().await.unwrap();
+    assert!(!guid.is_empty());
+    let noted = authed(
+        &api,
+        "PUT",
+        "/api/audit",
+        &token,
+        Some(json!({"guid": guid, "note": "left the note"})),
+    )
+    .await;
+    assert_eq!(noted.status(), 200);
+    let anon = client()
+        .put(format!("{}/api/audit", api.base))
+        .json(&json!({"guid": guid, "note": "no"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anon.status(), 401);
+
+    let list = authed(&api, "GET", "/api/console/audit", &token, None).await;
+    let list: Value = list.json().await.unwrap();
+    assert_eq!(list["retention_days"], 180);
+    assert_eq!(list["data"].as_array().unwrap().len(), 3);
+    assert!(list["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["note"] == "left the note" && row["guid"] == guid));
+    let kept = authed(
+        &api,
+        "POST",
+        "/api/console/audit/retention",
+        &token,
+        Some(json!({"days": 0})),
+    )
+    .await;
+    assert_eq!(kept.status(), 200);
+}
+
 impl TestApi {
     fn state_password_hash(&self, username: &str) -> String {
         let path = self.dir.path().join("hbbs-api.sqlite3");
