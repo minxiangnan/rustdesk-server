@@ -179,13 +179,29 @@ Assigning a device to another user moves it in these lists. The next login on th
 5. Disable the second user. That user's login should fail with the same incorrect-password error, and the device should leave the first client's list. Disabling the last admin should be refused.
 6. In Address books, add a shared book and a read-only rule for the second user. That user should see the book in the client and be unable to add a device.
 
+## Strategies
+
+One strategy applies to a device. A strategy set on the device replaces one set on the user, and a strategy set on the user replaces one set on the device group. The console stores the options. The heartbeat answers `strategy.config_options` and `modified_at` only when that stamp differs from the `modified_at` the client sent, so the client does not apply the same options on every heartbeat.
+
+The option names are the client's own settings, such as `approve-mode` and `enable-clipboard`. Options that would replace the server address, the relay, the key, account trust, or a credential are refused. The client also drops those if they are sent.
+
+The client overlays the keys it receives. A key removed from the strategy stays on the device until the strategy sets that key to an empty value and the client has no built-in default for it.
+
+### Manual test: strategies
+
+1. In the console, save a strategy with `approve-mode=password` and assign it to your user.
+2. Restart the client, or wait for the next heartbeat. The device's approval mode should follow that strategy.
+3. Assign a different strategy to that device. The device strategy should replace the user strategy, not merge with it.
+4. Put the device in a device group, clear the device and user strategies, and assign a strategy to the group. The group strategy should apply.
+5. Try to save `relay-server` or `enable-account-trust`. The console should refuse.
+
 ## Milestones after this one
 
 Each of these should be its own change.
 
 1. **Shared address books.** Done.
-2. **Web console.** This change.
-3. **Strategies.** One effective strategy per device. The public docs put the device above the user, and the user above the device group. The client already applies `strategy.config_options` from the heartbeat and already refuses the dangerous keys.
+2. **Web console.** Done.
+3. **Strategies.** This change.
 4. **Audit.** The client posts `/api/audit/{type}` for connections, file transfer, and alarms, and retries for about two minutes because a Pro server remembers the nonce for five minutes. Store them, answer 2xx, and expire them. Console actions are written by the server itself. The docs describe a retention period, with 0 meaning keep forever.
 5. **Account 2FA and email.** The login UI already handles `tfa_check`, `email_check`, and `verificationCode`. TOTP can be added on the account. Email needs SMTP that the operator configures; without it there is nothing to send.
 6. **OIDC.** The client already calls `/api/login-options`, `/api/oidc/auth`, and `/api/oidc/auth-query`. LDAP is not a separate call in this client. A later password check can ask a directory and still return the same access token. That needs a real directory to test, so it is not part of the OIDC work.

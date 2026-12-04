@@ -9,7 +9,8 @@
   h1 { font-size: 1.4rem; }
   section, form, .card { background: #fff; border: 1px solid #ddd; border-radius: 6px; padding: 1rem; margin: 0 0 1rem; }
   label { display: block; margin: 0.6rem 0 0.2rem; }
-  input, select, button { font: inherit; }
+  input, select, button, textarea { font: inherit; }
+  textarea { width: 100%; max-width: 32rem; }
   input, select { padding: 0.3rem 0.4rem; }
   button { margin: 0.4rem 0.4rem 0 0; padding: 0.35rem 0.7rem; }
   nav button { background: #fff; }
@@ -40,6 +41,7 @@
     <button type="button" data-panel="devices">Devices</button>
     <button type="button" data-panel="device-groups">Device groups</button>
     <button type="button" data-panel="books">Address books</button>
+    <button type="button" data-panel="strategies">Strategies</button>
     <button type="button" id="logout">Sign out</button>
   </nav>
   <div id="panel"></div>
@@ -136,6 +138,7 @@ function openPanel(name) {
   if (name === 'user-groups') return renderUserGroups();
   if (name === 'devices') return renderDevices();
   if (name === 'device-groups') return renderDeviceGroups();
+  if (name === 'strategies') return renderStrategies();
   return renderBooks();
 }
 
@@ -467,6 +470,95 @@ function showRules(book) {
     });
     box.appendChild(removeBook);
   }).catch(function (err) { setMessage(err.message); });
+}
+
+function optionText(options) {
+  return Object.keys(options || {}).sort().map(function (key) {
+    return key + '=' + options[key];
+  }).join('\n');
+}
+
+function optionsFrom(text) {
+  const options = {};
+  text.split('\n').forEach(function (line) {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    const eq = trimmed.indexOf('=');
+    if (eq <= 0) throw new Error('Each option needs a name and a value');
+    options[trimmed.slice(0, eq).trim()] = trimmed.slice(eq + 1);
+  });
+  return options;
+}
+
+function renderStrategies() {
+  panel.textContent = '';
+  return call('GET', '/api/console/strategies').then(function (data) {
+    panel.appendChild(h('p', { class: 'hint', text: 'One strategy applies. A device strategy replaces the user strategy, and a user strategy replaces the device group. The heartbeat sends it only when it changes. The client keeps a setting that you remove here; set the value empty to clear it. Server address, relay, key, and account-trust options are refused.' }));
+    (data.data || []).forEach(function (strategy) {
+      const card = h('div', { class: 'card' });
+      card.appendChild(h('strong', { text: strategy.name }));
+      card.appendChild(h('pre', { text: optionText(strategy.options) }));
+      const del = h('button', { type: 'button', text: 'Delete strategy' });
+      del.addEventListener('click', function () {
+        call('DELETE', '/api/console/strategies/' + encodeURIComponent(strategy.name))
+          .then(function () { return renderStrategies(); })
+          .catch(function (err) { setMessage(err.message); });
+      });
+      card.appendChild(del);
+      panel.appendChild(card);
+    });
+    const form = h('form');
+    const name = h('input', { id: 'st-name', required: 'required' });
+    const options = h('textarea', { id: 'st-options', rows: '6' });
+    form.appendChild(h('label', { for: 'st-name', text: 'Strategy name' }));
+    form.appendChild(name);
+    form.appendChild(h('label', { for: 'st-options', text: 'Options, one name=value on each line' }));
+    form.appendChild(options);
+    form.appendChild(h('button', { type: 'submit', text: 'Save strategy' }));
+    form.addEventListener('submit', function (event) {
+      event.preventDefault();
+      let parsed;
+      try { parsed = optionsFrom(options.value); }
+      catch (err) { setMessage(err.message); return; }
+      const path = '/api/console/strategies/' + encodeURIComponent(name.value.trim());
+      const exists = (data.data || []).some(function (strategy) { return strategy.name.toLowerCase() === name.value.trim().toLowerCase(); });
+      const request = exists
+        ? call('PUT', path, { options: parsed })
+        : call('POST', '/api/console/strategies', { name: name.value.trim(), options: parsed });
+      request.then(function () { return renderStrategies(); }).catch(function (err) { setMessage(err.message); });
+    });
+    panel.appendChild(form);
+    const assign = h('form');
+    const which = h('select', { id: 'st-which' });
+    (data.data || []).forEach(function (strategy) {
+      which.appendChild(h('option', { value: strategy.name, text: strategy.name }));
+    });
+    which.appendChild(h('option', { value: '', text: 'No strategy' }));
+    const kind = h('select', { id: 'st-kind' });
+    [['user', 'User'], ['device', 'Device'], ['device-group', 'Device group']].forEach(function (item) {
+      kind.appendChild(h('option', { value: item[0], text: item[1] }));
+    });
+    const target = h('input', { id: 'st-target', required: 'required' });
+    assign.appendChild(h('label', { for: 'st-which', text: 'Assign strategy' }));
+    assign.appendChild(which);
+    assign.appendChild(h('label', { for: 'st-kind', text: 'To' }));
+    assign.appendChild(kind);
+    assign.appendChild(h('label', { for: 'st-target', text: 'User, device id, or device group' }));
+    assign.appendChild(target);
+    assign.appendChild(h('button', { type: 'submit', text: 'Assign' }));
+    assign.addEventListener('submit', function (event) {
+      event.preventDefault();
+      const kindValue = kind.value;
+      const encoded = encodeURIComponent(target.value.trim());
+      let path = '/api/console/users/' + encoded + '/strategy';
+      if (kindValue === 'device') path = '/api/console/devices/' + encoded + '/strategy';
+      if (kindValue === 'device-group') path = '/api/console/device-groups/' + encoded + '/strategy';
+      call('POST', path, { strategy: which.value })
+        .then(function () { setMessage('Strategy assigned'); })
+        .catch(function (err) { setMessage(err.message); });
+    });
+    panel.appendChild(assign);
+  });
 }
 
 if (token()) {
