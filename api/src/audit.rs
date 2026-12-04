@@ -46,6 +46,9 @@ pub(crate) struct AuditRow {
 
 impl Db {
     pub(crate) fn device_uuid_matches(&self, rustdesk_id: &str, uuid: &str) -> Result<bool, String> {
+        if uuid == crate::db::UNBOUND_UUID {
+            return Ok(false);
+        }
         let conn = self.lock()?;
         let found: Option<i64> = conn
             .query_row(
@@ -227,6 +230,9 @@ pub async fn post(
         Ok(Value::Object(map)) => Value::Object(map),
         _ => return json_error(StatusCode::BAD_REQUEST, "Invalid audit record"),
     };
+    if kind == "conn" && value.get("nonce").is_none() && value.get("note").is_some() {
+        return toolbar_note(&state, &value);
+    }
     let nonce = match value.get("nonce").and_then(Value::as_str) {
         Some(nonce) if valid_nonce(nonce) => nonce.to_owned(),
         _ => return json_error(StatusCode::BAD_REQUEST, "Invalid nonce"),
@@ -259,6 +265,43 @@ pub async fn post(
         Ok(_) => StatusCode::OK.into_response(),
         Err(err) => fail(err),
     }
+}
+
+/// The session toolbar's Note sends `{id, session_id, note}` to the conn path
+/// with no nonce, uuid, or token. The controlling side has none of the
+/// controlled device's credentials, so the session id, a random number only
+/// the two ends of the connection hold, is what names the record. `0` is what
+/// a record carries before the session has an id, so it never matches.
+fn toolbar_note(state: &AppState, value: &Value) -> Response {
+    let device_id = json_string(value, "id");
+    let session_id = json_string(value, "session_id");
+    if device_id.is_empty() || session_id.is_empty() || session_id == "0" {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid session");
+    }
+    let Some(note) = value.get("note").and_then(Value::as_str).map(str::trim) else {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid note");
+    };
+    if !valid_audit_note(note) {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid note");
+    }
+    let guid = match state.inner().db.active_audit_guid(&device_id, &session_id) {
+        Ok(Some(guid)) => guid,
+        Ok(None) => return json_error(StatusCode::NOT_FOUND, "Audit record not found"),
+        Err(err) => return fail(err),
+    };
+    match state.inner().db.set_audit_note(&guid, note) {
+        Ok(_) => StatusCode::OK.into_response(),
+        Err(err) => fail(err),
+    }
+}
+
+/// The client's note box is a multi-line field, so line breaks and tabs are
+/// part of a note. Other control characters are not.
+fn valid_audit_note(note: &str) -> bool {
+    note.chars().count() <= 1024
+        && !note
+            .chars()
+            .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
 }
 
 pub async fn query(
@@ -294,7 +337,7 @@ pub async fn note(
         return json_error(StatusCode::BAD_REQUEST, "Invalid guid");
     }
     let note = body.note.trim();
-    if note.chars().count() > 1024 || note.chars().any(char::is_control) {
+    if !valid_audit_note(note) {
         return json_error(StatusCode::BAD_REQUEST, "Invalid note");
     }
     match state.inner().db.set_audit_note(guid, note) {

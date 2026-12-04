@@ -89,6 +89,9 @@ impl Db {
         rustdesk_id: &str,
         uuid: &str,
     ) -> Result<Option<EffectiveStrategy>, String> {
+        if uuid == crate::db::UNBOUND_UUID {
+            return Ok(None);
+        }
         let conn = self.lock()?;
         let row: Option<(Option<i64>, i64, Option<i64>, i64, Option<i64>, i64)> = conn
             .query_row(

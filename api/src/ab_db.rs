@@ -46,6 +46,7 @@ impl Db {
             )
             .optional()
             .map_err(|err| err.to_string())?;
+        let created = existing.is_none();
         let (book_id, guid) = if let Some(found) = existing {
             found
         } else {
@@ -58,21 +59,10 @@ impl Db {
             .map_err(map_sql)?;
             (tx.last_insert_rowid(), guid)
         };
-        let peers: i64 = tx
-            .query_row(
-                "SELECT COUNT(*) FROM ab_peers WHERE book_id = ?",
-                [book_id],
-                |row| row.get(0),
-            )
-            .map_err(|err| err.to_string())?;
-        let tags: i64 = tx
-            .query_row(
-                "SELECT COUNT(*) FROM ab_tags WHERE book_id = ?",
-                [book_id],
-                |row| row.get(0),
-            )
-            .map_err(|err| err.to_string())?;
-        if peers == 0 && tags == 0 {
+        // The legacy book is copied once, when My address book is created.
+        // Copying whenever the book is empty would bring back every device a
+        // user had just deleted, because the legacy row is never removed.
+        if created {
             let legacy: Option<String> = tx
                 .query_row(
                     "SELECT data FROM address_books WHERE user_id = ?",
@@ -444,14 +434,16 @@ impl Db {
     }
 
     pub(crate) fn delete_peers(&self, book_id: i64, ids: &[String]) -> Result<(), String> {
-        let conn = self.lock()?;
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(|err| err.to_string())?;
         for id in ids {
-            conn.execute(
+            tx.execute(
                 "DELETE FROM ab_peers WHERE book_id = ? AND peer_id = ?",
                 params![book_id, id],
             )
             .map_err(|err| err.to_string())?;
         }
+        tx.commit().map_err(|err| err.to_string())?;
         Ok(())
     }
 
@@ -533,15 +525,23 @@ impl Db {
     pub(crate) fn delete_tags(&self, book_id: i64, names: &[String]) -> Result<(), String> {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(|err| err.to_string())?;
+        // One pass over the book for the whole request. A pass per name held
+        // the only connection for names x devices rewrites.
+        let mut removed = std::collections::HashSet::new();
         for name in names {
-            tx.execute(
-                "DELETE FROM ab_tags WHERE book_id = ? AND name = ?",
-                params![book_id, name],
-            )
-            .map_err(|err| err.to_string())?;
-            let removed = name.clone();
+            let deleted = tx
+                .execute(
+                    "DELETE FROM ab_tags WHERE book_id = ? AND name = ?",
+                    params![book_id, name],
+                )
+                .map_err(|err| err.to_string())?;
+            if deleted > 0 {
+                removed.insert(name.as_str());
+            }
+        }
+        if !removed.is_empty() {
             rewrite_peer_tags(&tx, book_id, |tags| {
-                tags.retain(|tag| tag != &removed);
+                tags.retain(|tag| !removed.contains(tag.as_str()));
             })?;
         }
         tx.commit().map_err(|err| err.to_string())?;
@@ -672,7 +672,11 @@ fn rewrite_peer_tags(
                 names.push(name.to_owned());
             }
         }
+        let before = names.clone();
         edit(&mut names);
+        if names == before && before.len() == tags.len() {
+            continue;
+        }
         *tags = names.into_iter().map(serde_json::Value::String).collect();
         let text = serde_json::to_string(&value).map_err(|err| err.to_string())?;
         updates.push((peer_id, text));
