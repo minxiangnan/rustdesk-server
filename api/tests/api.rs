@@ -1534,6 +1534,243 @@ async fn email_code_is_sent_and_accepted_once() {
     assert!(signed["access_token"].as_str().unwrap().len() > 10);
 }
 
+#[tokio::test]
+async fn oidc_sign_in_creates_its_own_account() {
+    let api = spawn(true).await;
+    let alice = register(&api, "alice", "password-1", "111", "uuid-alice").await;
+    let alice: Value = alice.json().await.unwrap();
+    let token = token_of(&alice);
+    let (port_tx, port_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(oidc_idp(port_tx));
+    let port = port_rx.await.unwrap();
+    let issuer = format!("http://127.0.0.1:{port}");
+    let saved = authed(
+        &api,
+        "POST",
+        "/api/console/oidc",
+        &token,
+        Some(json!({
+            "name": "Local",
+            "issuer": issuer,
+            "client_id": "client",
+            "client_secret": "secret",
+            "redirect_url": format!("{}/api/oidc/callback", api.base)
+        })),
+    )
+    .await;
+    assert_eq!(saved.status(), 200);
+    let options = client()
+        .get(format!("{}/api/login-options", api.base))
+        .send()
+        .await
+        .unwrap();
+    let options: Value = options.json().await.unwrap();
+    assert_eq!(options, json!(["oidc/Local"]));
+
+    let started = client()
+        .post(format!("{}/api/oidc/auth", api.base))
+        .json(&json!({
+            "op": "Local",
+            "id": "444",
+            "uuid": "uuid-oidc",
+            "deviceInfo": {"os": "linux", "name": "web"}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(started.status(), 200);
+    let started: Value = started.json().await.unwrap();
+    let code = started["code"].as_str().unwrap();
+    let waiting = client()
+        .get(format!(
+            "{}/api/oidc/auth-query?code={code}&id=444&uuid=uuid-oidc",
+            api.base
+        ))
+        .send()
+        .await
+        .unwrap();
+    let waiting: Value = waiting.json().await.unwrap();
+    assert!(waiting["body"].as_str().unwrap().contains("No authed oidc is found"));
+    let page = client()
+        .get(started["url"].as_str().unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert!(page.text().await.unwrap().contains("Signed in"));
+    let done = client()
+        .get(format!(
+            "{}/api/oidc/auth-query?code={code}&id=444&uuid=uuid-oidc",
+            api.base
+        ))
+        .send()
+        .await
+        .unwrap();
+    let done: Value = done.json().await.unwrap();
+    let inner: Value = serde_json::from_str(done["body"].as_str().unwrap()).unwrap();
+    assert_eq!(inner["type"], "access_token");
+    let name = inner["user"]["name"].as_str().unwrap();
+    assert_ne!(name, "alice");
+    let other = client()
+        .get(format!(
+            "{}/api/oidc/auth-query?code={code}&id=555&uuid=uuid-other",
+            api.base
+        ))
+        .send()
+        .await
+        .unwrap();
+    let other: Value = other.json().await.unwrap();
+    assert!(other["body"].as_str().unwrap().contains("Device does not match"));
+
+    let again = client()
+        .post(format!("{}/api/oidc/auth", api.base))
+        .json(&json!({"op": "Local", "id": "444", "uuid": "uuid-oidc"}))
+        .send()
+        .await
+        .unwrap();
+    let again: Value = again.json().await.unwrap();
+    let page = client()
+        .get(again["url"].as_str().unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert!(page.status().is_success());
+    let second = client()
+        .get(format!(
+            "{}/api/oidc/auth-query?code={}&id=444&uuid=uuid-oidc",
+            api.base,
+            again["code"].as_str().unwrap()
+        ))
+        .send()
+        .await
+        .unwrap();
+    let second: Value = second.json().await.unwrap();
+    let second: Value = serde_json::from_str(second["body"].as_str().unwrap()).unwrap();
+    assert_eq!(second["user"]["name"], name);
+}
+
+async fn oidc_idp(port_tx: tokio::sync::oneshot::Sender<u16>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = format!("http://127.0.0.1:{port}");
+    port_tx.send(port).unwrap();
+    loop {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            break;
+        };
+        let base = base.clone();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 8192];
+            let mut got = 0usize;
+            let header_end = loop {
+                if got == buf.len() {
+                    return;
+                }
+                let n = match socket.read(&mut buf[got..]).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => n,
+                };
+                got += n;
+                if let Some(pos) = buf[..got].windows(4).position(|item| item == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+            let length = head
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    if name.eq_ignore_ascii_case("content-length") {
+                        value.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            while got < header_end + length {
+                let n = match socket.read(&mut buf[got..]).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => n,
+                };
+                got += n;
+            }
+            let first = head.lines().next().unwrap_or("");
+            let target = first.split_whitespace().nth(1).unwrap_or("");
+            let (path, query) = target.split_once('?').unwrap_or((target, ""));
+            let response = if path.ends_with("/.well-known/openid-configuration") {
+                http_body(
+                    200,
+                    "application/json",
+                    &format!(
+                        "{{\"authorization_endpoint\":\"{base}/authorize\",\"token_endpoint\":\"{base}/token\",\"userinfo_endpoint\":\"{base}/userinfo\"}}"
+                    ),
+                )
+            } else if path == "/authorize" {
+                let state = query_value(query, "state");
+                let redirect = query_value(query, "redirect_uri");
+                let loc = format!("{redirect}?code=idp-code&state={state}");
+                format!("HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            } else if path == "/token" {
+                let form = String::from_utf8_lossy(&buf[header_end..header_end + length]);
+                if query_value(&form, "code_verifier").is_empty() {
+                    http_body(400, "application/json", "{\"error\":\"missing verifier\"}")
+                } else {
+                    http_body(200, "application/json", "{\"access_token\":\"idp-access\",\"token_type\":\"Bearer\"}")
+                }
+            } else if path == "/userinfo" {
+                http_body(
+                    200,
+                    "application/json",
+                    "{\"sub\":\"user-1\",\"preferred_username\":\"alice\"}",
+                )
+            } else {
+                http_body(404, "text/plain", "missing")
+            };
+            let _ = socket.write_all(response.as_bytes()).await;
+        });
+    }
+}
+
+fn http_body(status: u16, content: &str, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status} OK\r\nContent-Type: {content}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+fn query_value(query: &str, key: &str) -> String {
+    for pair in query.split('&') {
+        let Some((name, value)) = pair.split_once('=') else {
+            continue;
+        };
+        if name == key {
+            return percent_decode(value);
+        }
+    }
+    String::new()
+}
+
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let Ok(byte) = u8::from_str_radix(
+                std::str::from_utf8(&bytes[index + 1..index + 3]).unwrap_or(""),
+                16,
+            ) {
+                out.push(byte);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(if bytes[index] == b'+' { b' ' } else { bytes[index] });
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn unix_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
