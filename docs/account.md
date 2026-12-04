@@ -86,6 +86,8 @@ Start hbbs with the relay name, not a cached public IP:
 hbbs -r your-name.example.net:21117
 ```
 
+The `rustdesk/rustdesk-server` image on Docker Hub only accepts that value as `-r=your-name.example.net:21117`. Compose passes it that way. A binary built from this repository accepts either spelling.
+
 Keep the DDNS TTL at 60 seconds or less. `RELAY_HOST=your-name.example.net docker compose -f docker-compose.account.yml up -d --build` publishes 21115, 21116, and 21117, and publishes the API only on `127.0.0.1:21114`.
 
 Relay bandwidth is already above a 1 MB/s uplink at the hbbr defaults. Nothing there is changed.

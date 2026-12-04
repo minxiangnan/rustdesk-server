@@ -3,7 +3,7 @@
 services:
   hbbs:
     image: rustdesk/rustdesk-server:latest
-    command: hbbs -r ${RELAY_HOST:?set RELAY_HOST to your DDNS name}:21117
+    command: hbbs -r=${RELAY_HOST:?set RELAY_HOST to your DDNS name}:21117
     volumes:
       - ./data:/root
     ports:
