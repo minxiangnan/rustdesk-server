@@ -17,8 +17,12 @@ impl Drop for TestApi {
 }
 
 async fn spawn(allow_register: bool) -> TestApi {
+    spawn_with(allow_register, false).await
+}
+
+async fn spawn_with(allow_register: bool, trust_proxy: bool) -> TestApi {
     let dir = tempfile::tempdir().unwrap();
-    let state = hbbs_api::AppState::open(dir.path(), allow_register, false).unwrap();
+    let state = hbbs_api::AppState::open(dir.path(), allow_register, trust_proxy).unwrap();
     let app = hbbs_api::router(state.clone()).into_make_service_with_connect_info::<SocketAddr>();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -161,6 +165,60 @@ async fn wrong_password_matches_unknown_user_and_then_rate_limits() {
 
     let ok = login(&api, "alice", "password-1", "111", "uuid-alice").await;
     assert_eq!(ok.status(), 200);
+}
+
+#[tokio::test]
+async fn login_limit_follows_the_account_and_the_connecting_address() {
+    let api = spawn(false).await;
+    register(&api, "alice", "password-1", "111", "uuid-alice").await;
+    for i in 0..8 {
+        let name = if i % 2 == 0 { "Alice" } else { "ALICE" };
+        let response = login(&api, name, "not-the-password", "111", "uuid-alice").await;
+        assert_eq!(response.status(), 401);
+    }
+    let mixed = login(&api, "alice", "not-the-password", "111", "uuid-alice").await;
+    assert_eq!(mixed.status(), 429);
+    let spoofed = client()
+        .post(format!("{}/api/login", api.base))
+        .header("X-Forwarded-For", "203.0.113.9")
+        .json(&json!({
+            "username": "alice",
+            "password": "not-the-password",
+            "id": "111",
+            "uuid": "uuid-alice"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(spoofed.status(), 429);
+
+    let proxied = spawn_with(true, true).await;
+    register(&proxied, "alice", "password-1", "111", "uuid-alice").await;
+    let fail = |forwarded: &'static str| {
+        let base = proxied.base.clone();
+        async move {
+            client()
+                .post(format!("{base}/api/login"))
+                .header("X-Forwarded-For", forwarded)
+                .json(&json!({
+                    "username": "alice",
+                    "password": "not-the-password",
+                    "id": "111",
+                    "uuid": "uuid-alice"
+                }))
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+    for _ in 0..8 {
+        let response = fail("198.51.100.9, 203.0.113.8").await;
+        assert_eq!(response.status(), 401);
+    }
+    let same_hop = fail("198.51.100.1, 203.0.113.8").await;
+    assert_eq!(same_hop.status(), 429);
+    let other_hop = fail("203.0.113.8, 198.51.100.20").await;
+    assert_eq!(other_hop.status(), 401);
 }
 
 #[tokio::test]
@@ -415,6 +473,38 @@ async fn same_account_trust_token_is_single_use_and_not_a_username() {
     .await;
     let expired: Value = expired.json().await.unwrap();
     assert_eq!(expired["ok"], false);
+
+    let skew = hbbs_api::sign_for_test(
+        &api.state,
+        &hbbs_api::Claims {
+            v: 1,
+            from: "111".into(),
+            to: "222".into(),
+            exp: unix_now() - 10,
+            jti: "skew-jti".into(),
+        },
+    )
+    .unwrap();
+    let first_skew = authed(
+        &api,
+        "POST",
+        "/api/account-trust/verify",
+        &token_b,
+        Some(json!({"token": skew})),
+    )
+    .await;
+    let first_skew: Value = first_skew.json().await.unwrap();
+    assert_eq!(first_skew["ok"], true);
+    let replayed = authed(
+        &api,
+        "POST",
+        "/api/account-trust/verify",
+        &token_b,
+        Some(json!({"token": skew})),
+    )
+    .await;
+    let replayed: Value = replayed.json().await.unwrap();
+    assert_eq!(replayed["ok"], false);
 
     let off = authed(
         &api,
@@ -1091,6 +1181,19 @@ async fn console_grants_one_device_and_hides_the_rest() {
     assert_eq!(denied.status(), 401);
     let denied: Value = denied.json().await.unwrap();
     assert_eq!(denied["error"], "Incorrect username or password");
+    let bob_stopped = authed(&api, "GET", "/api/peers", &bob_token, None).await;
+    assert_eq!(bob_stopped.status(), 401);
+    let enabled = authed(
+        &api,
+        "POST",
+        "/api/console/users/bob/status",
+        &alice_token,
+        Some(json!({"status": 1})),
+    )
+    .await;
+    assert_eq!(enabled.status(), 200);
+    let bob_old = authed(&api, "GET", "/api/peers", &bob_token, None).await;
+    assert_eq!(bob_old.status(), 401);
 
     let page = client().get(format!("{}/console", api.base)).send().await.unwrap();
     assert_eq!(page.status(), 200);
@@ -1464,6 +1567,49 @@ async fn authenticator_is_required_after_the_password() {
         .await
         .unwrap();
     assert_eq!(again.status(), 401);
+    assert!(hbbs_api::totp::matches(secret, &right_code, unix_now()));
+    let second_login = login(&api, "alice", "password-1", "111", "uuid-alice").await;
+    let second_login: Value = second_login.json().await.unwrap();
+    assert_eq!(second_login["tfa_type"], "tfa_check");
+    let reused = client()
+        .post(format!("{}/api/login", api.base))
+        .json(&json!({
+            "username": "alice",
+            "secret": second_login["secret"].as_str().unwrap(),
+            "tfaCode": right_code,
+            "id": "111",
+            "uuid": "uuid-alice"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reused.status(), 401);
+}
+
+#[tokio::test]
+async fn password_change_revokes_existing_sessions() {
+    let api = spawn(true).await;
+    let alice = register(&api, "alice", "password-1", "111", "uuid-alice").await;
+    let alice: Value = alice.json().await.unwrap();
+    let alice_token = token_of(&alice);
+    let bob = register(&api, "bob", "password-2", "222", "uuid-bob").await;
+    let bob: Value = bob.json().await.unwrap();
+    let bob_token = token_of(&bob);
+    let changed = authed(
+        &api,
+        "POST",
+        "/api/console/users/bob/password",
+        &alice_token,
+        Some(json!({"password": "password-3"})),
+    )
+    .await;
+    assert_eq!(changed.status(), 200);
+    let bob_old = authed(&api, "GET", "/api/peers", &bob_token, None).await;
+    assert_eq!(bob_old.status(), 401);
+    let alice_still = authed(&api, "GET", "/api/peers", &alice_token, None).await;
+    assert_eq!(alice_still.status(), 200);
+    let bob_new = login(&api, "bob", "password-3", "222", "uuid-bob").await;
+    assert_eq!(bob_new.status(), 200);
 }
 
 #[tokio::test]

@@ -16,23 +16,28 @@ pub fn at(secret_b32: &str, unix: i64) -> Option<String> {
 }
 
 pub fn matches(secret_b32: &str, code: &str, unix: i64) -> bool {
+    matched_step(secret_b32, code, unix).is_some()
+}
+
+/// The 30-second step a code matches, preferring the newest step in the window.
+pub fn matched_step(secret_b32: &str, code: &str, unix: i64) -> Option<i64> {
     if code.len() != 6 || !code.bytes().all(|byte| byte.is_ascii_digit()) {
-        return false;
+        return None;
     }
     let Ok(code) = code.parse::<u32>() else {
-        return false;
+        return None;
     };
     let Ok(secret) = base32_decode(secret_b32) else {
-        return false;
+        return None;
     };
     let step = unix.div_euclid(30);
-    for delta in [-1_i64, 0, 1] {
+    for delta in [1_i64, 0, -1] {
         let counter = step + delta;
         if counter >= 0 && hotp(&secret, counter as u64) == code {
-            return true;
+            return Some(counter);
         }
     }
-    false
+    None
 }
 
 fn hotp(secret: &[u8], counter: u64) -> u32 {

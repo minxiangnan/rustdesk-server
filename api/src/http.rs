@@ -79,12 +79,18 @@ pub fn valid_password(value: &str) -> bool {
     (8..=128).contains(&chars) && value.len() <= 512
 }
 
-fn client_ip(addr: SocketAddr, headers: &HeaderMap, trust_proxy: bool) -> String {
+/// The socket address is the client, unless a trusted proxy appended the
+/// address it actually accepted. The left-most X-Forwarded-For value is
+/// whatever the caller sent, so the rate limit uses the right-most address.
+pub(crate) fn client_ip(addr: SocketAddr, headers: &HeaderMap, trust_proxy: bool) -> String {
     if trust_proxy {
         if let Some(forwarded) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-            let first = forwarded.split(',').next().map(str::trim).unwrap_or("");
-            if first.parse::<std::net::IpAddr>().is_ok() {
-                return first.to_owned();
+            if let Some(ip) = forwarded
+                .rsplit(',')
+                .map(str::trim)
+                .find(|part| part.parse::<std::net::IpAddr>().is_ok())
+            {
+                return ip.to_owned();
             }
         }
     }
@@ -750,7 +756,8 @@ pub async fn trust_verify(
     if !allowed {
         return Json(json!({"ok": false})).into_response();
     }
-    let consumed = match state.inner().db.consume_jti(&claims.jti, claims.exp, now()) {
+    let remember_until = claims.exp.saturating_add(trust::CLOCK_SKEW_SECS);
+    let consumed = match state.inner().db.consume_jti(&claims.jti, remember_until, now()) {
         Ok(consumed) => consumed,
         Err(err) => {
             log::error!("trust jti failed: {err}");

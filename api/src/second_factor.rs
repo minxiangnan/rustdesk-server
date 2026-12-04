@@ -119,19 +119,33 @@ pub async fn complete(
     if let Err(response) = limited(&state, &limit_key) {
         return response;
     }
-    let accepted = match check_code(&state, &found, &body) {
-        Ok(accepted) => accepted,
+    let checked = match check_code(&state, &found, &body) {
+        Ok(checked) => checked,
         Err(response) => return response,
     };
-    if !accepted {
-        if let Err(err) = state.inner().db.record_login_failure(&limit_key, now()) {
-            log::error!("record code failure: {err}");
+    let step = match checked {
+        CodeCheck::Reject => {
+            if let Err(err) = state.inner().db.record_login_failure(&limit_key, now()) {
+                log::error!("record code failure: {err}");
+            }
+            return json_error(StatusCode::UNAUTHORIZED, BAD_CODE);
         }
-        return json_error(StatusCode::UNAUTHORIZED, BAD_CODE);
-    }
-    if let Err(err) = state.inner().db.delete_challenge(&secret_hash) {
-        log::error!("delete challenge failed: {err}");
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error");
+        CodeCheck::Email => None,
+        CodeCheck::Totp(step) => Some(step),
+    };
+    match state.inner().db.consume_challenge(&secret_hash, now(), step) {
+        Ok(crate::db::Consume::Spent) => {}
+        Ok(crate::db::Consume::Replayed) => {
+            if let Err(err) = state.inner().db.record_login_failure(&limit_key, now()) {
+                log::error!("record code failure: {err}");
+            }
+            return json_error(StatusCode::UNAUTHORIZED, BAD_CODE);
+        }
+        Ok(crate::db::Consume::Gone) => return json_error(StatusCode::UNAUTHORIZED, BAD_CODE),
+        Err(err) => {
+            log::error!("consume challenge failed: {err}");
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error");
+        }
     }
     if let Err(err) = state.inner().db.clear_login_failures(&limit_key) {
         log::error!("clear code failures: {err}");
@@ -324,16 +338,29 @@ fn user_named(state: &AppState, name: &str) -> Result<Option<User>, Response> {
     }
 }
 
-fn check_code(state: &AppState, found: &Challenge, body: &Credentials) -> Result<bool, Response> {
+enum CodeCheck {
+    Reject,
+    Email,
+    Totp(i64),
+}
+
+fn check_code(state: &AppState, found: &Challenge, body: &Credentials) -> Result<CodeCheck, Response> {
     if found.kind == "totp" {
         let factor = state.inner().db.factor(found.user_id).map_err(database)?;
-        return Ok(totp::matches(&factor.totp_secret, body.tfa_code.trim(), now()));
+        return Ok(match totp::matched_step(&factor.totp_secret, body.tfa_code.trim(), now()) {
+            Some(step) => CodeCheck::Totp(step),
+            None => CodeCheck::Reject,
+        });
     }
     if found.kind == "email" {
         let presented = sha256_hex(body.verification_code.trim());
-        return Ok(same(&found.code_hash, &presented));
+        return Ok(if same(&found.code_hash, &presented) {
+            CodeCheck::Email
+        } else {
+            CodeCheck::Reject
+        });
     }
-    Ok(false)
+    Ok(CodeCheck::Reject)
 }
 
 fn store_challenge(state: &AppState, user_id: i64, kind: &str, code: &str) -> Result<String, Response> {
@@ -475,15 +502,6 @@ fn named_user(state: &AppState, name: &str) -> Result<User, Response> {
 }
 
 fn client_ip(addr: SocketAddr, headers: &HeaderMap, trust_proxy: bool) -> String {
-    if trust_proxy {
-        if let Some(forwarded) = headers.get("x-forwarded-for").and_then(|value| value.to_str().ok())
-        {
-            let first = forwarded.split(',').next().map(str::trim).unwrap_or("");
-            if first.parse::<std::net::IpAddr>().is_ok() {
-                return first.to_owned();
-            }
-        }
-    }
-    addr.ip().to_string()
+    http::client_ip(addr, headers, trust_proxy)
 }
 
