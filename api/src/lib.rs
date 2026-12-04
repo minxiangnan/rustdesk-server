@@ -14,6 +14,7 @@ mod db;
 mod http;
 mod org;
 mod password;
+mod strategy;
 mod trust;
 
 use std::net::SocketAddr;
@@ -110,6 +111,17 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/console/devices", get(console::devices))
         .route("/api/console/devices/:id/assign", post(console::device_assign))
+        .route("/api/console/strategies", get(strategy::list).post(strategy::add))
+        .route(
+            "/api/console/strategies/:name",
+            put(strategy::update).delete(strategy::delete),
+        )
+        .route("/api/console/users/:name/strategy", post(strategy::assign_user))
+        .route("/api/console/devices/:id/strategy", post(strategy::assign_device))
+        .route(
+            "/api/console/device-groups/:name/strategy",
+            post(strategy::assign_device_group),
+        )
         .route("/api/heartbeat", post(http::heartbeat))
         .route("/api/sysinfo", post(http::sysinfo))
         .route("/api/ab", get(http::ab_get).post(http::ab_post))

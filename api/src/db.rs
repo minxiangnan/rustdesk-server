@@ -155,6 +155,17 @@ impl Db {
                 color INTEGER NOT NULL,
                 PRIMARY KEY (book_id, name)
             );
+            CREATE TABLE IF NOT EXISTS strategies (
+                id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+                options TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS strategy_clock (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                stamp INTEGER NOT NULL
+            );
+            INSERT OR IGNORE INTO strategy_clock (id, stamp) VALUES (1, 0);
             ",
         )
         .map_err(|err| err.to_string())?;
@@ -523,6 +534,27 @@ fn ensure_columns(conn: &Connection) -> Result<(), String> {
     add_column(conn, "devices", "note", "TEXT NOT NULL DEFAULT ''")?;
     add_column(conn, "devices", "enabled", "INTEGER NOT NULL DEFAULT 1")?;
     add_column(conn, "devices", "device_group_id", "INTEGER")?;
+    add_column(conn, "devices", "strategy_id", "INTEGER")?;
+    add_column(
+        conn,
+        "devices",
+        "strategy_assigned_at",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    add_column(conn, "users", "strategy_id", "INTEGER")?;
+    add_column(
+        conn,
+        "users",
+        "strategy_assigned_at",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    add_column(conn, "device_groups", "strategy_id", "INTEGER")?;
+    add_column(
+        conn,
+        "device_groups",
+        "strategy_assigned_at",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
     add_column(conn, "user_groups", "note", "TEXT NOT NULL DEFAULT ''")?;
     add_column(
         conn,
