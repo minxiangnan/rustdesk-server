@@ -29,7 +29,7 @@ pub fn now() -> i64 {
         .unwrap_or(0)
 }
 
-fn json_error(status: StatusCode, message: &str) -> Response {
+pub(crate) fn json_error(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({"error": message}))).into_response()
 }
 
@@ -144,7 +144,7 @@ fn login_response(token: &str, user: &UserView, public_b64: &str) -> Response {
     .into_response()
 }
 
-fn require_session(state: &AppState, headers: &HeaderMap) -> Result<Session, Response> {
+pub(crate) fn require_session(state: &AppState, headers: &HeaderMap) -> Result<Session, Response> {
     let Some(token) = bearer(headers) else {
         return Err(json_error(StatusCode::UNAUTHORIZED, "Unauthorized"));
     };

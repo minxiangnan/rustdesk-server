@@ -10,7 +10,7 @@ This is a clean-room account service for the open-source RustDesk client. RustDe
 - A device is bound when that account logs in on it. Logging out removes it from the other devices' lists.
 - The existing client **Accessible devices** tab lists those devices. `GET /api/users` and `GET /api/peers` return the caller's own account only.
 - The green online dot is still hbbs answering `OnlineRequest`. `status: 1` in the API means the device is enabled, which is what the client already expects. It is not the online dot.
-- The legacy address book (`GET`/`POST /api/ab`) is stored per account. `POST /api/ab/personal` stays 404, which is the client's signal to remain in legacy mode.
+- The legacy address book (`GET`/`POST /api/ab`) is still stored per account. The first call to `POST /api/ab/personal` copies it into My address book when that book is empty, then the client uses the shared-book API. See [Shared address books](#shared-address-books).
 - Devices on the same account can connect without the remote password when the controlled device allows it. That switch is on after login until the user turns it off.
 
 ## Trust
@@ -125,11 +125,38 @@ Use a real hostname and a real certificate. Install the client build from the ac
 
 The Rust client was not compiled here. This machine has no Flutter, libvpx, or libopus, and the client's `libs/hbb_common` submodule is not checked out. The client changes are untested until a desktop or Android build runs the manual list above.
 
+## Shared address books
+
+`POST /api/ab/personal` returns `{guid}` and the client leaves legacy mode. `POST /api/ab/settings` returns `max_peer_one_ab: 0`, so the client does not apply a license cap. This server still refuses a book past 2000 devices, 200 tags, or 100 rules, and a user past 50 shared books.
+
+My address book is only the signed-in user. An admin does not see it. A shared book is created with `POST /api/ab/shared` or `hbbs-api ab add --name NAME --owner USER`. The name `My address book` and `Legacy address book` are rejected so they cannot collide with the client's own entries.
+
+Rules are read-only (1), read/write (2), and full control (3). A user rule replaces a group rule, and a group rule replaces everyone, even when the more specific rule is weaker. Among several groups, the highest permission is used. The owner is full control. An admin with no matching rule is full control on a shared book; an explicit rule for that admin still wins. Full control can rename, delete, and add rules. Read/write can edit devices and tags. Read-only can view them and use the saved password.
+
+The book password is returned as `info.password` to anyone who can see the book, and a device password is returned on that device. The client uses the device password first. Personal entries keep `hash` and drop `password`. Shared entries keep `password` and drop `hash`. A successful peer or tag change is HTTP 200 with an empty body, which is what the client treats as success.
+
+```bash
+hbbs-api group add --name ops --data-dir /var/lib/hbbs-api
+hbbs-api group member add --group ops --user bob --data-dir /var/lib/hbbs-api
+hbbs-api ab add --name Office --owner alice --password-file /path/to/secret --data-dir /var/lib/hbbs-api
+hbbs-api ab rule add --guid GUID --type group --group ops --permission ro --data-dir /var/lib/hbbs-api
+```
+
+The shared-book password is read from `--password-file` only. Groups are admin-only over HTTP (`Admin only`, not the string the device list treats as a Pro upgrade). There is no recycle bin: deleting a device removes that entry.
+
+### Manual test: shared address books
+
+1. Log in on a client that already has a legacy address book. After this server is updated, My address book should contain those devices.
+2. On the server, add a shared book and a read-only rule for a second user. That user should see the book, the book password, and be unable to add a device.
+3. Change that user's rule to read/write. Adding a device, a tag, and an alias should succeed, and a rename of the book should fail.
+4. Add a full-control group rule and a read-only user rule for the same person. The user rule should win.
+5. Turn the API off. The address book should show the last error instead of a password prompt from this feature. Connecting to a device still uses the normal prompt.
+
 ## Milestones after this one
 
-Each of these should be its own change. They are not in this version.
+Each of these should be its own change.
 
-1. **Shared address books.** The client already calls `/api/ab/personal`, `/api/ab/settings`, and `/api/ab/shared/profiles`, then the peer and tag routes. Returning 200 from `/api/ab/personal` switches the client out of legacy mode, so that route has to land together with the rest. The public docs and the client's `ShareRule` use read-only (1), read/write (2), and full control (3), with user, then group, then everyone when more than one rule matches.
+1. **Shared address books.** This change.
 2. **Web console.** Same port 21114: users, user groups, devices, device groups, and which groups can reach each other. The client already calls `GET /api/device-group/accessible` and ignores a 404.
 3. **Strategies.** One effective strategy per device. The public docs put the device above the user, and the user above the device group. The client already applies `strategy.config_options` from the heartbeat and already refuses the dangerous keys.
 4. **Audit.** The client posts `/api/audit/{type}` for connections, file transfer, and alarms, and retries for about two minutes because a Pro server remembers the nonce for five minutes. Store them, answer 2xx, and expire them. Console actions are written by the server itself. The docs describe a retention period, with 0 meaning keep forever.
@@ -139,6 +166,6 @@ Each of these should be its own change. They are not in this version.
 
 ## Not implemented, and why
 
-- **Custom client generator.** Pro's console builds and signs Windows, macOS, and Android clients. That needs their builder, signing keys, and a build for each OS. This repository does not have those. The open client can already import a custom config, and milestone 3 pushes settings without rebuilding a client.
+- **Custom client generator.** Pro's console builds and signs Windows, macOS, and Android clients. That needs their builder, signing keys, and a build for each OS. This repository does not have those. The open client can already import a custom config, and the strategy milestone pushes settings without rebuilding a client.
 - **License activation and licensed-device limits.** Those are the commercial Pro service. This server does not phone home and does not enforce a license count.
 - **A default `admin` / `test1234` account.** The public console docs mention that default. Shipping a known password would be unsafe, so the first account or `hbbs-api user add` is the bootstrap instead.

@@ -89,6 +89,8 @@ async fn authed(
     let request = match method {
         "GET" => client().get(format!("{}{path}", api.base)),
         "POST" => client().post(format!("{}{path}", api.base)),
+        "PUT" => client().put(format!("{}{path}", api.base)),
+        "DELETE" => client().delete(format!("{}{path}", api.base)),
         _ => panic!("method"),
     };
     let request = request.header("Authorization", format!("Bearer {token}"));
@@ -232,7 +234,9 @@ async fn current_user_peers_and_legacy_address_book() {
     assert_eq!(peers["data"][0]["info"]["os"], "linux");
 
     let personal = authed(&api, "POST", "/api/ab/personal", &token, Some(json!({}))).await;
-    assert_eq!(personal.status(), 404);
+    assert_eq!(personal.status(), 200);
+    let personal: Value = personal.json().await.unwrap();
+    assert!(personal["guid"].as_str().unwrap().len() > 8);
     let empty = authed(&api, "GET", "/api/ab", &token, None).await;
     assert_eq!(empty.text().await.unwrap(), "null");
     let book = r#"{"tags":[],"peers":[{"id":"222"}]}"#;
@@ -430,6 +434,364 @@ async fn same_account_trust_token_is_single_use_and_not_a_username() {
     )
     .await;
     assert_eq!(denied.status(), 404);
+}
+
+#[tokio::test]
+async fn shared_address_book_rules_and_legacy_migration() {
+    let api = spawn(true).await;
+    let alice = register(&api, "alice", "password-1", "111", "uuid-a").await;
+    let alice: Value = alice.json().await.unwrap();
+    let alice_token = token_of(&alice);
+    let bob = register(&api, "bob", "password-2", "222", "uuid-b").await;
+    let bob: Value = bob.json().await.unwrap();
+    let bob_token = token_of(&bob);
+    let cara = register(&api, "cara", "password-3", "333", "uuid-c").await;
+    let cara: Value = cara.json().await.unwrap();
+    let cara_token = token_of(&cara);
+
+    let legacy = r#"{"tags":["home"],"peers":[{"id":"222","hash":"abc","password":"no","alias":"desk"}],"tag_colors":"{\"home\":255}"}"#;
+    let saved = authed(&api, "POST", "/api/ab", &alice_token, Some(json!({"data": legacy}))).await;
+    assert_eq!(saved.status(), 200);
+    let personal = authed(&api, "POST", "/api/ab/personal", &alice_token, None).await;
+    assert_eq!(personal.status(), 200);
+    let personal: Value = personal.json().await.unwrap();
+    let personal_guid = personal["guid"].as_str().unwrap().to_owned();
+    let settings = authed(&api, "POST", "/api/ab/settings", &alice_token, None).await;
+    let settings: Value = settings.json().await.unwrap();
+    assert_eq!(settings["max_peer_one_ab"], 0);
+
+    let peers = authed(
+        &api,
+        "POST",
+        &format!("/api/ab/peers?ab={personal_guid}&current=1&pageSize=100"),
+        &alice_token,
+        None,
+    )
+    .await;
+    let peers: Value = peers.json().await.unwrap();
+    assert_eq!(peers["total"], 1);
+    assert_eq!(peers["data"][0]["hash"], "abc");
+    assert!(peers["data"][0].get("password").is_none());
+    let tags = authed(&api, "POST", &format!("/api/ab/tags/{personal_guid}"), &alice_token, None).await;
+    let tags: Value = tags.json().await.unwrap();
+    assert_eq!(tags[0]["color"], 255);
+    let hidden = authed(
+        &api,
+        "POST",
+        &format!("/api/ab/peers?ab={personal_guid}"),
+        &bob_token,
+        None,
+    )
+    .await;
+    assert_eq!(hidden.status(), 404);
+
+    let reserved = authed(
+        &api,
+        "POST",
+        "/api/ab/shared",
+        &alice_token,
+        Some(json!({"name": "My address book"})),
+    )
+    .await;
+    assert_eq!(reserved.status(), 400);
+    let created = authed(
+        &api,
+        "POST",
+        "/api/ab/shared",
+        &alice_token,
+        Some(json!({"name": "Office", "password": "book-secret", "note": "lab"})),
+    )
+    .await;
+    assert_eq!(created.status(), 200);
+    let created: Value = created.json().await.unwrap();
+    let guid = created["guid"].as_str().unwrap().to_owned();
+    let profiles = authed(
+        &api,
+        "POST",
+        "/api/ab/shared/profiles?current=1&pageSize=100",
+        &alice_token,
+        None,
+    )
+    .await;
+    let profiles: Value = profiles.json().await.unwrap();
+    assert_eq!(profiles["data"][0]["rule"], 3);
+    assert_eq!(profiles["data"][0]["info"]["password"], "book-secret");
+    let unseen = authed(
+        &api,
+        "POST",
+        "/api/ab/shared/profiles?current=1&pageSize=100",
+        &bob_token,
+        None,
+    )
+    .await;
+    let unseen: Value = unseen.json().await.unwrap();
+    assert_eq!(unseen["total"], 0);
+
+    let everyone = authed(
+        &api,
+        "POST",
+        &format!("/api/ab/shared/{guid}/rules"),
+        &alice_token,
+        Some(json!({"type": "everyone", "permission": "ro"})),
+    )
+    .await;
+    assert_eq!(everyone.status(), 200);
+    let bob_profiles = authed(
+        &api,
+        "POST",
+        "/api/ab/shared/profiles?current=1&pageSize=100",
+        &bob_token,
+        None,
+    )
+    .await;
+    let bob_profiles: Value = bob_profiles.json().await.unwrap();
+    assert_eq!(bob_profiles["data"][0]["rule"], 1);
+    let denied = authed(
+        &api,
+        "POST",
+        &format!("/api/ab/peer/add/{guid}"),
+        &bob_token,
+        Some(json!({"id": "444", "password": "x"})),
+    )
+    .await;
+    assert_eq!(denied.status(), 403);
+
+    let user_rule = authed(
+        &api,
+        "POST",
+        &format!("/api/ab/shared/{guid}/rules"),
+        &alice_token,
+        Some(json!({"type": "user", "user": "bob", "permission": 2})),
+    )
+    .await;
+    assert_eq!(user_rule.status(), 200);
+    let bob_profiles = authed(
+        &api,
+        "POST",
+        "/api/ab/shared/profiles?current=1&pageSize=100",
+        &bob_token,
+        None,
+    )
+    .await;
+    let bob_profiles: Value = bob_profiles.json().await.unwrap();
+    assert_eq!(bob_profiles["data"][0]["rule"], 2);
+    let added = authed(
+        &api,
+        "POST",
+        &format!("/api/ab/peer/add/{guid}"),
+        &bob_token,
+        Some(json!({"id": "444", "password": "device-secret", "hash": "no", "forceAlwaysRelay": true})),
+    )
+    .await;
+    assert_eq!(added.status(), 200);
+    assert_eq!(added.text().await.unwrap(), "");
+    let peers = authed(
+        &api,
+        "POST",
+        &format!("/api/ab/peers?ab={guid}&current=1&pageSize=100"),
+        &bob_token,
+        None,
+    )
+    .await;
+    let peers: Value = peers.json().await.unwrap();
+    assert_eq!(peers["data"][0]["password"], "device-secret");
+    assert!(peers["data"][0].get("hash").is_none());
+    assert_eq!(peers["data"][0]["forceAlwaysRelay"], "true");
+    let rename = authed(
+        &api,
+        "PUT",
+        &format!("/api/ab/shared/{guid}"),
+        &bob_token,
+        Some(json!({"name": "Other"})),
+    )
+    .await;
+    assert_eq!(rename.status(), 403);
+
+    let group = authed(&api, "POST", "/api/user-groups", &alice_token, Some(json!({"name": "ops"}))).await;
+    assert_eq!(group.status(), 200);
+    let member = authed(
+        &api,
+        "POST",
+        "/api/user-groups/ops/members",
+        &alice_token,
+        Some(json!({"username": "cara"})),
+    )
+    .await;
+    assert_eq!(member.status(), 200);
+    let group_rule = authed(
+        &api,
+        "POST",
+        &format!("/api/ab/shared/{guid}/rules"),
+        &alice_token,
+        Some(json!({"type": "group", "group": "ops", "permission": "full"})),
+    )
+    .await;
+    assert_eq!(group_rule.status(), 200);
+    let cara_profiles = authed(
+        &api,
+        "POST",
+        "/api/ab/shared/profiles?current=1&pageSize=100",
+        &cara_token,
+        None,
+    )
+    .await;
+    let cara_profiles: Value = cara_profiles.json().await.unwrap();
+    assert_eq!(cara_profiles["data"][0]["rule"], 3);
+    let weaker = authed(
+        &api,
+        "POST",
+        &format!("/api/ab/shared/{guid}/rules"),
+        &cara_token,
+        Some(json!({"type": "user", "user": "cara", "permission": "ro"})),
+    )
+    .await;
+    assert_eq!(weaker.status(), 200);
+    let cara_profiles = authed(
+        &api,
+        "POST",
+        "/api/ab/shared/profiles?current=1&pageSize=100",
+        &cara_token,
+        None,
+    )
+    .await;
+    let cara_profiles: Value = cara_profiles.json().await.unwrap();
+    assert_eq!(cara_profiles["data"][0]["rule"], 1);
+
+    let tag = authed(
+        &api,
+        "POST",
+        &format!("/api/ab/tag/add/{guid}"),
+        &bob_token,
+        Some(json!({"name": "lab", "color": 255})),
+    )
+    .await;
+    assert_eq!(tag.status(), 200);
+    let tagged = authed(
+        &api,
+        "PUT",
+        &format!("/api/ab/peer/update/{guid}"),
+        &bob_token,
+        Some(json!({"id": "444", "tags": ["lab"]})),
+    )
+    .await;
+    assert_eq!(tagged.status(), 200);
+    let renamed = authed(
+        &api,
+        "PUT",
+        &format!("/api/ab/tag/rename/{guid}"),
+        &bob_token,
+        Some(json!({"old": "lab", "new": "bench"})),
+    )
+    .await;
+    assert_eq!(renamed.status(), 200);
+    let peers = authed(
+        &api,
+        "POST",
+        &format!("/api/ab/peers?ab={guid}&current=1&pageSize=100"),
+        &alice_token,
+        None,
+    )
+    .await;
+    let peers: Value = peers.json().await.unwrap();
+    assert_eq!(peers["data"][0]["tags"], json!(["bench"]));
+    let removed = authed(
+        &api,
+        "DELETE",
+        &format!("/api/ab/tag/{guid}"),
+        &bob_token,
+        Some(json!(["bench"])),
+    )
+    .await;
+    assert_eq!(removed.status(), 200);
+    let peers = authed(
+        &api,
+        "POST",
+        &format!("/api/ab/peers?ab={guid}&current=1&pageSize=100"),
+        &alice_token,
+        None,
+    )
+    .await;
+    let peers: Value = peers.json().await.unwrap();
+    assert_eq!(peers["data"][0]["tags"], json!([]));
+
+    let personal_add = authed(
+        &api,
+        "POST",
+        &format!("/api/ab/peer/add/{personal_guid}"),
+        &alice_token,
+        Some(json!({"id": "333", "hash": "hhh", "password": "plain"})),
+    )
+    .await;
+    assert_eq!(personal_add.status(), 200);
+    let peers = authed(
+        &api,
+        "POST",
+        &format!("/api/ab/peers?ab={personal_guid}&current=1&pageSize=100"),
+        &alice_token,
+        None,
+    )
+    .await;
+    let peers: Value = peers.json().await.unwrap();
+    let added_personal = peers["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|peer| peer["id"] == "333")
+        .unwrap();
+    assert_eq!(added_personal["hash"], "hhh");
+    assert!(added_personal.get("password").is_none());
+    let nope = authed(&api, "POST", "/api/user-groups", &bob_token, Some(json!({"name": "nope"}))).await;
+    assert_eq!(nope.status(), 403);
+    let nope: Value = nope.json().await.unwrap();
+    assert_ne!(nope["error"], "Admin required!");
+}
+
+#[tokio::test]
+async fn cli_shares_a_book_with_one_user() {
+    let api = spawn(true).await;
+    register(&api, "alice", "password-1", "111", "uuid-a").await;
+    register(&api, "bob", "password-2", "222", "uuid-b").await;
+    let dir = api.dir.path().to_str().unwrap();
+    let created = Command::new(env!("CARGO_BIN_EXE_hbbs-api"))
+        .args(["--data-dir", dir, "ab", "add", "--name", "Office", "--owner", "alice"])
+        .output()
+        .unwrap();
+    assert!(created.status.success(), "{}", String::from_utf8_lossy(&created.stderr));
+    let created: Value = serde_json::from_slice(&created.stdout).unwrap();
+    let guid = created["guid"].as_str().unwrap();
+    let rule = Command::new(env!("CARGO_BIN_EXE_hbbs-api"))
+        .args([
+            "--data-dir",
+            dir,
+            "ab",
+            "rule",
+            "add",
+            "--guid",
+            guid,
+            "--type",
+            "user",
+            "--user",
+            "bob",
+            "--permission",
+            "ro",
+        ])
+        .output()
+        .unwrap();
+    assert!(rule.status.success(), "{}", String::from_utf8_lossy(&rule.stderr));
+    let bob = login(&api, "bob", "password-2", "222", "uuid-b").await;
+    let bob: Value = bob.json().await.unwrap();
+    let profiles = authed(
+        &api,
+        "POST",
+        "/api/ab/shared/profiles?current=1&pageSize=100",
+        token_of(&bob).as_str(),
+        None,
+    )
+    .await;
+    let profiles: Value = profiles.json().await.unwrap();
+    assert_eq!(profiles["data"][0]["name"], "Office");
+    assert_eq!(profiles["data"][0]["rule"], 1);
+    assert!(profiles["data"][0]["info"].is_null());
 }
 
 #[tokio::test]
