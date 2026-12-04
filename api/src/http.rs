@@ -133,15 +133,14 @@ fn view_from_session(session: &Session) -> UserView {
     }
 }
 
-fn login_response(token: &str, user: &UserView, public_b64: &str) -> Response {
-    Json(json!({
+fn login_response(token: &str, user: &UserView, public_b64: &str) -> Value {
+    json!({
         "access_token": token,
         "type": "access_token",
         "tfa_type": "",
         "secret": "",
         "user": user_json(user, public_b64)
-    }))
-    .into_response()
+    })
 }
 
 pub(crate) fn require_session(state: &AppState, headers: &HeaderMap) -> Result<Session, Response> {
@@ -198,8 +197,20 @@ pub async fn health() -> Json<Value> {
     Json(json!({"ok": true}))
 }
 
-pub async fn login_options() -> Json<Vec<String>> {
-    Json(Vec::new())
+pub async fn login_options(State(state): State<AppState>) -> Response {
+    match state.inner().db.oidc_names() {
+        Ok(names) => Json(
+            names
+                .into_iter()
+                .map(|name| format!("oidc/{name}"))
+                .collect::<Vec<_>>(),
+        )
+        .into_response(),
+        Err(err) => {
+            log::error!("login options failed: {err}");
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error")
+        }
+    }
 }
 
 pub async fn register(
@@ -338,13 +349,24 @@ fn check_limit(state: &AppState, key: &str) -> Result<(), Response> {
 }
 
 pub(crate) fn issue_session(state: &AppState, user_id: i64, body: &Credentials) -> Response {
+    match login_json(state, user_id, body) {
+        Ok(value) => Json(value).into_response(),
+        Err(response) => response,
+    }
+}
+
+pub(crate) fn login_json(
+    state: &AppState,
+    user_id: i64,
+    body: &Credentials,
+) -> Result<Value, Response> {
     let id_owned;
     let uuid_owned;
     let info_owned;
     let device = match (&body.id, &body.uuid) {
         (Some(id), Some(uuid)) if !id.is_empty() => {
             if !valid_id(id) || uuid.is_empty() || uuid.len() > 128 || !valid_uuid(uuid) {
-                return json_error(StatusCode::BAD_REQUEST, "Invalid device id");
+                return Err(json_error(StatusCode::BAD_REQUEST, "Invalid device id"));
             }
             id_owned = id.clone();
             uuid_owned = uuid.clone();
@@ -356,7 +378,7 @@ pub(crate) fn issue_session(state: &AppState, user_id: i64, body: &Credentials) 
             ))
         }
         (Some(id), _) if !id.is_empty() => {
-            return json_error(StatusCode::BAD_REQUEST, "Invalid device id");
+            return Err(json_error(StatusCode::BAD_REQUEST, "Invalid device id"));
         }
         _ => None,
     };
@@ -369,25 +391,25 @@ pub(crate) fn issue_session(state: &AppState, user_id: i64, body: &Credentials) 
     {
         Ok(FinishLogin::Ok) => {}
         Ok(FinishLogin::IdTaken) => {
-            return json_error(
+            return Err(json_error(
                 StatusCode::CONFLICT,
                 "This ID is already registered to another account",
-            );
+            ));
         }
         Err(err) => {
             log::error!("finish login failed: {err}");
-            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error");
+            return Err(json_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"));
         }
     }
     let user = match state.inner().db.user_by_username(&body.username) {
         Ok(Some(user)) => user,
-        Ok(None) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"),
+        Ok(None) => return Err(json_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error")),
         Err(err) => {
             log::error!("reload user failed: {err}");
-            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error");
+            return Err(json_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"));
         }
     };
-    login_response(&token, &view_from_user(&user), &state.inner().keys.public_b64)
+    Ok(login_response(&token, &view_from_user(&user), &state.inner().keys.public_b64))
 }
 
 fn valid_uuid(value: &str) -> bool {

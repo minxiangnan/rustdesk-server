@@ -184,6 +184,29 @@ impl Db {
             );
             CREATE INDEX IF NOT EXISTS audit_events_session ON audit_events(device_id, session_id);
             CREATE INDEX IF NOT EXISTS audit_events_created ON audit_events(created_at);
+            CREATE TABLE IF NOT EXISTS oidc_providers (
+                name TEXT PRIMARY KEY COLLATE NOCASE,
+                issuer TEXT NOT NULL,
+                client_id TEXT NOT NULL,
+                client_secret TEXT NOT NULL,
+                redirect_url TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS oidc_logins (
+                code_hash TEXT PRIMARY KEY,
+                provider TEXT NOT NULL,
+                device_id TEXT NOT NULL DEFAULT '',
+                device_uuid TEXT NOT NULL DEFAULT '',
+                device_info TEXT NOT NULL DEFAULT '',
+                verifier TEXT NOT NULL,
+                expires_at INTEGER NOT NULL,
+                result TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS oidc_identities (
+                issuer TEXT NOT NULL,
+                subject TEXT NOT NULL,
+                user_id INTEGER NOT NULL,
+                PRIMARY KEY (issuer, subject)
+            );
             CREATE TABLE IF NOT EXISTS login_challenges (
                 secret_hash TEXT PRIMARY KEY,
                 user_id INTEGER NOT NULL,
@@ -726,6 +749,219 @@ impl Db {
         .map_err(|err| err.to_string())?;
         Ok(())
     }
+
+    pub(crate) fn oidc_names(&self) -> Result<Vec<String>, String> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare("SELECT name FROM oidc_providers ORDER BY name COLLATE NOCASE")
+            .map_err(|err| err.to_string())?;
+        let rows = stmt
+            .query_map([], |row| row.get(0))
+            .map_err(|err| err.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|err| err.to_string())
+    }
+
+    pub(crate) fn oidc_provider(&self, name: &str) -> Result<Option<OidcProvider>, String> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT name, issuer, client_id, client_secret, redirect_url FROM oidc_providers WHERE name = ?",
+            [name],
+            read_provider,
+        )
+        .optional()
+        .map_err(|err| err.to_string())
+    }
+
+    pub(crate) fn upsert_oidc(&self, provider: &OidcProvider, keep_secret: bool) -> Result<(), String> {
+        let conn = self.lock()?;
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM oidc_providers", [], |row| row.get(0))
+            .map_err(|err| err.to_string())?;
+        let exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM oidc_providers WHERE name = ?",
+                [&provider.name],
+                |row| row.get(0),
+            )
+            .map_err(|err| err.to_string())?;
+        if exists == 0 && count >= 10 {
+            return Err("bad: Too many login options".to_owned());
+        }
+        conn.execute(
+            "INSERT INTO oidc_providers (name, issuer, client_id, client_secret, redirect_url)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(name) DO UPDATE SET
+               issuer = excluded.issuer,
+               client_id = excluded.client_id,
+               client_secret = CASE WHEN ? THEN oidc_providers.client_secret ELSE excluded.client_secret END,
+               redirect_url = excluded.redirect_url",
+            params![
+                provider.name,
+                provider.issuer,
+                provider.client_id,
+                provider.client_secret,
+                provider.redirect_url,
+                if keep_secret { 1 } else { 0 }
+            ],
+        )
+        .map_err(|err| err.to_string())?;
+        Ok(())
+    }
+
+    pub(crate) fn delete_oidc(&self, name: &str) -> Result<bool, String> {
+        let conn = self.lock()?;
+        let changed = conn
+            .execute("DELETE FROM oidc_providers WHERE name = ?", [name])
+            .map_err(|err| err.to_string())?;
+        Ok(changed > 0)
+    }
+
+    pub(crate) fn insert_oidc_login(
+        &self,
+        code_hash: &str,
+        provider: &str,
+        device_id: &str,
+        device_uuid: &str,
+        device_info: &str,
+        verifier: &str,
+        expires_at: i64,
+        now: i64,
+    ) -> Result<(), String> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(|err| err.to_string())?;
+        tx.execute("DELETE FROM oidc_logins WHERE expires_at < ?", [now])
+            .map_err(|err| err.to_string())?;
+        tx.execute(
+            "INSERT INTO oidc_logins
+             (code_hash, provider, device_id, device_uuid, device_info, verifier, expires_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+            params![code_hash, provider, device_id, device_uuid, device_info, verifier, expires_at],
+        )
+        .map_err(|err| err.to_string())?;
+        tx.commit().map_err(|err| err.to_string())
+    }
+
+    pub(crate) fn oidc_login(&self, code_hash: &str) -> Result<Option<OidcPending>, String> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT l.device_id, l.device_uuid, l.device_info, l.verifier, l.expires_at, l.result,
+                    p.issuer, p.client_id, p.client_secret, p.redirect_url
+             FROM oidc_logins l JOIN oidc_providers p ON p.name = l.provider
+             WHERE l.code_hash = ?",
+            [code_hash],
+            |row| {
+                Ok(OidcPending {
+                    device_id: row.get(0)?,
+                    device_uuid: row.get(1)?,
+                    device_info: row.get(2)?,
+                    verifier: row.get(3)?,
+                    expires_at: row.get(4)?,
+                    result: row.get(5)?,
+                    issuer: row.get(6)?,
+                    client_id: row.get(7)?,
+                    client_secret: row.get(8)?,
+                    redirect_url: row.get(9)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|err| err.to_string())
+    }
+
+    pub(crate) fn set_oidc_result(&self, code_hash: &str, result: &str) -> Result<bool, String> {
+        let conn = self.lock()?;
+        let changed = conn
+            .execute(
+                "UPDATE oidc_logins SET result = ? WHERE code_hash = ? AND result = ''",
+                params![result, code_hash],
+            )
+            .map_err(|err| err.to_string())?;
+        Ok(changed > 0)
+    }
+
+    pub(crate) fn oidc_account(
+        &self,
+        issuer: &str,
+        subject: &str,
+        candidates: &[String],
+        password_hash: &str,
+        now: i64,
+    ) -> Result<OidcAccount, String> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(|err| err.to_string())?;
+        let existing: Option<i64> = tx
+            .query_row(
+                "SELECT user_id FROM oidc_identities WHERE issuer = ? AND subject = ?",
+                params![issuer, subject],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|err| err.to_string())?;
+        if let Some(user_id) = existing {
+            let user = read_user_id(&tx, user_id)?;
+            let status = user.status;
+            return if status == 0 {
+                Ok(OidcAccount::Disabled)
+            } else {
+                Ok(OidcAccount::User(user))
+            };
+        }
+        let count: i64 = tx
+            .query_row("SELECT COUNT(*) FROM users", [], |row| row.get(0))
+            .map_err(|err| err.to_string())?;
+        let mut chosen = None;
+        for name in candidates {
+            let taken: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM users WHERE username = ?",
+                    [name],
+                    |row| row.get(0),
+                )
+                .map_err(|err| err.to_string())?;
+            if taken == 0 {
+                chosen = Some(name.clone());
+                break;
+            }
+        }
+        let Some(username) = chosen else {
+            return Err("bad: Could not choose a username".to_owned());
+        };
+        tx.execute(
+            "INSERT INTO users (username, password_hash, is_admin, status, display_name, created_at)
+             VALUES (?, ?, ?, 1, '', ?)",
+            params![username, password_hash, if count == 0 { 1 } else { 0 }, now],
+        )
+        .map_err(|err| err.to_string())?;
+        let user_id = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO oidc_identities (issuer, subject, user_id) VALUES (?, ?, ?)",
+            params![issuer, subject, user_id],
+        )
+        .map_err(|err| err.to_string())?;
+        let user = read_user_id(&tx, user_id)?;
+        tx.commit().map_err(|err| err.to_string())?;
+        Ok(OidcAccount::User(user))
+    }
+}
+
+fn read_provider(row: &rusqlite::Row<'_>) -> rusqlite::Result<OidcProvider> {
+    Ok(OidcProvider {
+        name: row.get(0)?,
+        issuer: row.get(1)?,
+        client_id: row.get(2)?,
+        client_secret: row.get(3)?,
+        redirect_url: row.get(4)?,
+    })
+}
+
+fn read_user_id(conn: &Connection, user_id: i64) -> Result<User, String> {
+    conn.query_row(
+        "SELECT id, username, password_hash, is_admin, status, display_name FROM users WHERE id = ?",
+        [user_id],
+        read_user,
+    )
+    .map_err(|err| err.to_string())
 }
 
 pub(crate) struct Factor {
@@ -750,6 +986,33 @@ pub(crate) struct SmtpSettings {
     pub password: String,
     pub from: String,
     pub tls: String,
+}
+
+#[derive(Clone)]
+pub(crate) struct OidcProvider {
+    pub name: String,
+    pub issuer: String,
+    pub client_id: String,
+    pub client_secret: String,
+    pub redirect_url: String,
+}
+
+pub(crate) struct OidcPending {
+    pub device_id: String,
+    pub device_uuid: String,
+    pub device_info: String,
+    pub verifier: String,
+    pub expires_at: i64,
+    pub result: String,
+    pub issuer: String,
+    pub client_id: String,
+    pub client_secret: String,
+    pub redirect_url: String,
+}
+
+pub(crate) enum OidcAccount {
+    User(User),
+    Disabled,
 }
 
 pub(crate) struct Challenge {

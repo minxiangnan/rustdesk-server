@@ -44,6 +44,7 @@
     <button type="button" data-panel="strategies">Strategies</button>
     <button type="button" data-panel="audit">Audit</button>
     <button type="button" data-panel="sign-in">Sign-in</button>
+    <button type="button" data-panel="oidc">OIDC</button>
     <button type="button" id="logout">Sign out</button>
   </nav>
   <div id="panel"></div>
@@ -143,6 +144,7 @@ function openPanel(name) {
   if (name === 'strategies') return renderStrategies();
   if (name === 'audit') return renderAudit();
   if (name === 'sign-in') return renderSignIn();
+  if (name === 'oidc') return renderOidc();
   return renderBooks();
 }
 
@@ -686,6 +688,50 @@ function renderSignIn() {
       });
       panel.appendChild(card);
     });
+  });
+}
+
+function renderOidc() {
+  panel.textContent = '';
+  return call('GET', '/api/console/oidc').then(function (data) {
+    panel.appendChild(h('p', { class: 'hint', text: 'A named login service appears on the client sign-in dialog. The redirect URL must be this server plus /api/oidc/callback, and the login service must allow it. A person who signs in this way gets their own account. An existing username is not taken over. LDAP is not a client call and is not configured here.' }));
+    const form = h('form');
+    const name = h('input', { id: 'oidc-name' });
+    const issuer = h('input', { id: 'oidc-issuer' });
+    const client = h('input', { id: 'oidc-client' });
+    const secret = h('input', { id: 'oidc-secret', type: 'password' });
+    const redirect = h('input', { id: 'oidc-redirect' });
+    form.appendChild(h('label', { for: 'oidc-name', text: 'Name' }));
+    form.appendChild(name);
+    form.appendChild(h('label', { for: 'oidc-issuer', text: 'Issuer URL' }));
+    form.appendChild(issuer);
+    form.appendChild(h('label', { for: 'oidc-client', text: 'Client id' }));
+    form.appendChild(client);
+    form.appendChild(h('label', { for: 'oidc-secret', text: 'Client secret' }));
+    form.appendChild(secret);
+    form.appendChild(h('label', { for: 'oidc-redirect', text: 'Redirect URL' }));
+    form.appendChild(redirect);
+    form.appendChild(h('button', { type: 'submit', text: 'Save login service' }));
+    form.addEventListener('submit', function (event) {
+      event.preventDefault();
+      call('POST', '/api/console/oidc', {
+        name: name.value, issuer: issuer.value, client_id: client.value,
+        client_secret: secret.value, redirect_url: redirect.value
+      }).then(function () { return renderOidc(); }).catch(function (err) { setMessage(err.message); });
+    });
+    panel.appendChild(form);
+    const table = h('table');
+    table.appendChild(h('tr', {}, [h('th', { text: 'Name' }), h('th', { text: 'Issuer' }), h('th', { text: '' })]));
+    (data.data || []).forEach(function (row) {
+      const remove = h('button', { type: 'button', text: 'Remove' });
+      remove.addEventListener('click', function () {
+        call('DELETE', '/api/console/oidc/' + encodeURIComponent(row.name))
+          .then(function () { return renderOidc(); })
+          .catch(function (err) { setMessage(err.message); });
+      });
+      table.appendChild(h('tr', {}, [h('td', { text: row.name }), h('td', { text: row.issuer }), h('td', {}, [remove])]));
+    });
+    panel.appendChild(table);
   });
 }
 

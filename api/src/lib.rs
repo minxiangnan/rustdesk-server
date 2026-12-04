@@ -13,6 +13,7 @@ mod access;
 mod console;
 mod db;
 mod http;
+mod oidc;
 mod org;
 mod password;
 mod second_factor;
@@ -81,6 +82,11 @@ pub fn router(state: AppState) -> Router {
         .route("/api/login-options", get(http::login_options))
         .route("/api/register", post(http::register))
         .route("/api/login", post(http::login))
+        .route("/api/oidc/auth", post(oidc::auth))
+        .route("/api/oidc/auth-query", get(oidc::query))
+        .route("/api/oidc/callback", get(oidc::callback))
+        .route("/api/console/oidc", get(oidc::list).post(oidc::save))
+        .route("/api/console/oidc/:name", delete(oidc::delete))
         .route("/api/logout", post(http::logout))
         .route("/api/currentUser", post(http::current_user))
         .route("/api/users", get(http::users))
