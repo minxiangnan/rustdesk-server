@@ -1,0 +1,8 @@
+# The account API image is built with the repository root as its context.
+.git
+target
+api/target
+data
+.env
+*.sqlite3
+!db_v2.sqlite3

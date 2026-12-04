@@ -42,7 +42,7 @@ your-name.example.net {
 ## What this version does
 
 - Username and password accounts. The first account is the admin. There is no default password.
-- A device is bound when that account logs in on it. Logging out removes it from the other devices' lists.
+- A device is bound when that account logs in on it. Logging out removes it from the other devices' lists. The server keeps what an admin set on the device (disabled, group, strategy, note), so signing in again does not undo it.
 - The existing client **Accessible devices** tab lists the caller's devices, plus devices an access rule grants. With no rule, `GET /api/users` and `GET /api/peers` still return only the caller, including when that caller is the admin.
 - The green online dot is still hbbs answering `OnlineRequest`. `status: 1` in the API means the device is enabled, which is what the client already expects. It is not the online dot.
 - The legacy address book (`GET`/`POST /api/ab`) is still stored per account. The first call to `POST /api/ab/personal` copies it into My address book when that book is empty, then the client uses the shared-book API. See [Shared address books](#shared-address-books).
@@ -131,7 +131,7 @@ Relay bandwidth is already above a 1 MB/s uplink at the hbbr defaults. Nothing t
 
 ## Client
 
-Log in with the username and password. The device shows up for the other devices on that account under Accessible devices. The password screen on desktop, and the Account section on Android, has **Let devices on this account connect without a password**. It is on until set to off. Logging out clears the token and the pinned key.
+Log in with the username and password. The device shows up for the other devices on that account under Accessible devices. The password screen on desktop, and the Account section on Android, has **Let devices on this account connect without a password**. It is on until set to off. Logging out clears the token and the pinned key. The client does not send the account token to hbbs, only to the API server, and it uses same-account trust only when the API server is reached over https (or at a loopback or private address) and the connection to the other device is encrypted, which needs the Key from step 4 to be set.
 
 The connection carries the token in `LoginRequest.account_trust_token` (protobuf field 20). Older clients leave it empty and use the password as before.
 
@@ -141,7 +141,7 @@ The connection carries the token in `LoginRequest.account_trust_token` (protobuf
 - Heartbeats and sysinfo updates do not create devices. Both the id and the uuid stored at login have to match.
 - The same id with a different uuid is rejected, so a different installation cannot take over an id. The same id and the same uuid can move to another account; that is the same installation logging in as someone else, and the previous session for that device is revoked.
 - Strategy pushes cannot write `enable-account-trust`, `account-trust-pubkey`, or `account-access-token`.
-- The access token is 32 random bytes. The database stores its SHA-256. It expires after 30 days.
+- The access token is 32 random bytes. The database stores its SHA-256. It expires 30 days after it was last used. Using it, or a heartbeat from the device it is bound to, pushes the end back, so a signed-in device that keeps running stays signed in. Same-account trust is checked with the controlled device's own token, so a fixed 30 days would have ended trust on an unattended machine a month after sign-in.
 - Usernames are 1–64 characters from `A-Za-z0-9._-`. Passwords are 8–128 characters.
 
 ## Manual test
@@ -276,7 +276,7 @@ LDAP is not a separate call in this client. Checking a password against a direct
 
 ### Manual test: OpenID Connect
 
-1. At the login service, register a client whose redirect URL is `https://your-name.example:21114/api/oidc/callback`.
+1. At the login service, register a client whose redirect URL is `https://your-name.example.net/api/oidc/callback` (the same origin as the API server set in the client; 21114 is not published).
 2. On the OIDC page, save the name, issuer URL, client id, client secret, and that redirect URL.
 3. In the client, the sign-in dialog should show that name. Choose it, sign in at the login service, and close the browser window. The client should show the device list.
 4. Sign in again with the same login service. It should be the same account, not a second one.
