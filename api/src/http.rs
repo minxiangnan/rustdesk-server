@@ -407,6 +407,7 @@ pub struct PageQuery {
     current: Option<i64>,
     #[serde(rename = "pageSize")]
     page_size: Option<i64>,
+    status: Option<i64>,
 }
 
 fn page(query: &PageQuery) -> (i64, i64) {
@@ -427,16 +428,33 @@ pub async fn users(
         Ok(session) => session,
         Err(response) => return response,
     };
-    let (limit, offset) = page(&query);
-    if offset > 0 {
-        return Json(json!({"total": 1, "data": []})).into_response();
+    if query.status == Some(0) {
+        return Json(json!({"total": 0, "data": []})).into_response();
     }
-    let _ = limit;
-    Json(json!({
-        "total": 1,
-        "data": [user_json(&view_from_session(&session), &state.inner().keys.public_b64)]
-    }))
-    .into_response()
+    let directory = match state.inner().db.accessible_directory(session.user_id) {
+        Ok(directory) => directory,
+        Err(err) => return directory_error(err),
+    };
+    let (limit, offset) = page(&query);
+    let total = directory.users.len() as i64;
+    let data: Vec<Value> = directory
+        .users
+        .into_iter()
+        .skip(offset as usize)
+        .take(limit as usize)
+        .map(|user| {
+            user_json(
+                &UserView {
+                    username: user.username,
+                    display_name: user.display_name,
+                    status: user.status,
+                    is_admin: user.is_admin,
+                },
+                &state.inner().keys.public_b64,
+            )
+        })
+        .collect();
+    Json(json!({"total": total, "data": data})).into_response()
 }
 
 pub async fn peers(
@@ -448,47 +466,85 @@ pub async fn peers(
         Ok(session) => session,
         Err(response) => return response,
     };
-    let (limit, offset) = page(&query);
-    let (total, rows) = match state.inner().db.peers(session.user_id, limit, offset) {
-        Ok(rows) => rows,
-        Err(err) => {
-            log::error!("peer list failed: {err}");
-            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error");
-        }
+    if query.status == Some(0) {
+        return Json(json!({"total": 0, "data": []})).into_response();
+    }
+    let directory = match state.inner().db.accessible_directory(session.user_id) {
+        Ok(directory) => directory,
+        Err(err) => return directory_error(err),
     };
-    let data: Vec<Value> = rows
+    let (limit, offset) = page(&query);
+    let total = directory.devices.len() as i64;
+    let data: Vec<Value> = directory
+        .devices
         .into_iter()
-        .map(|row| {
-            let mut info: Value =
-                serde_json::from_str(&row.info).unwrap_or_else(|_| json!({}));
-            if let Some(object) = info.as_object_mut() {
-                let missing_name = object
-                    .get("device_name")
-                    .and_then(Value::as_str)
-                    .map(|name| name.is_empty())
-                    .unwrap_or(true);
-                if missing_name {
-                    object.insert(
-                        "device_name".to_owned(),
-                        Value::String(row.rustdesk_id.clone()),
-                    );
-                }
-                object
-                    .entry("username")
-                    .or_insert_with(|| Value::String(row.username.clone()));
-            }
-            json!({
-                "id": row.rustdesk_id,
-                "info": info,
-                "status": 1,
-                "user": row.username,
-                "user_name": row.username,
-                "device_group_name": "",
-                "note": ""
-            })
-        })
+        .skip(offset as usize)
+        .take(limit as usize)
+        .map(peer_json)
         .collect();
     Json(json!({"total": total, "data": data})).into_response()
+}
+
+pub async fn accessible_device_groups(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<PageQuery>,
+) -> Response {
+    let session = match require_session(&state, &headers) {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    let directory = match state.inner().db.accessible_directory(session.user_id) {
+        Ok(directory) => directory,
+        Err(err) => return directory_error(err),
+    };
+    let (limit, offset) = page(&query);
+    let total = directory.device_group_names.len() as i64;
+    let data: Vec<Value> = directory
+        .device_group_names
+        .into_iter()
+        .skip(offset as usize)
+        .take(limit as usize)
+        .map(|name| json!({"name": name}))
+        .collect();
+    Json(json!({"total": total, "data": data})).into_response()
+}
+
+fn peer_json(row: crate::org::DirectoryDevice) -> Value {
+    let mut info: Value = serde_json::from_str(&row.info).unwrap_or_else(|_| json!({}));
+    if let Some(object) = info.as_object_mut() {
+        let missing_name = object
+            .get("device_name")
+            .and_then(Value::as_str)
+            .map(|name| name.is_empty())
+            .unwrap_or(true);
+        if missing_name {
+            object.insert(
+                "device_name".to_owned(),
+                Value::String(row.rustdesk_id.clone()),
+            );
+        }
+        object
+            .entry("username")
+            .or_insert_with(|| Value::String(row.username.clone()));
+    }
+    json!({
+        "id": row.rustdesk_id,
+        "info": info,
+        "status": 1,
+        "user": row.username,
+        "user_name": row.username,
+        "device_group_name": row.device_group_name,
+        "note": row.note
+    })
+}
+
+fn directory_error(err: String) -> Response {
+    if let Some(message) = err.strip_prefix("bad: ") {
+        return json_error(StatusCode::BAD_REQUEST, message);
+    }
+    log::error!("directory failed: {err}");
+    json_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error")
 }
 
 #[derive(Deserialize)]

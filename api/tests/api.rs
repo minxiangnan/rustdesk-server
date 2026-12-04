@@ -836,6 +836,270 @@ async fn password_is_hashed_and_cli_does_not_take_it_as_an_argument() {
     assert!(!text.contains("--password "));
 }
 
+#[tokio::test]
+async fn console_grants_one_device_and_hides_the_rest() {
+    let api = spawn(true).await;
+    let alice = register(&api, "alice", "password-1", "111", "uuid-alice").await;
+    let alice: Value = alice.json().await.unwrap();
+    let alice_token = token_of(&alice);
+    let bob = register(&api, "bob", "password-2", "222", "uuid-bob").await;
+    let bob: Value = bob.json().await.unwrap();
+    let bob_token = token_of(&bob);
+
+    let peers = authed(
+        &api,
+        "GET",
+        "/api/peers?current=1&pageSize=100&accessible=&status=1",
+        &alice_token,
+        None,
+    )
+    .await;
+    let peers: Value = peers.json().await.unwrap();
+    assert_eq!(peers["total"], 1);
+    assert_eq!(peers["data"][0]["id"], "111");
+
+    let console_devices = authed(&api, "GET", "/api/console/devices", &alice_token, None).await;
+    let console_devices: Value = console_devices.json().await.unwrap();
+    let ids: Vec<&str> = console_devices["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row["id"].as_str())
+        .collect();
+    assert!(ids.contains(&"111") && ids.contains(&"222"));
+
+    let groups = authed(
+        &api,
+        "GET",
+        "/api/device-group/accessible?current=1&pageSize=100",
+        &alice_token,
+        None,
+    )
+    .await;
+    let groups: Value = groups.json().await.unwrap();
+    assert_eq!(groups["total"], 0);
+
+    let created = authed(
+        &api,
+        "POST",
+        "/api/console/user-groups",
+        &alice_token,
+        Some(json!({"name": "Staff"})),
+    )
+    .await;
+    assert_eq!(created.status(), 200);
+    let added = authed(
+        &api,
+        "POST",
+        "/api/console/user-groups/Staff/members",
+        &alice_token,
+        Some(json!({"username": "bob"})),
+    )
+    .await;
+    assert_eq!(added.status(), 200);
+    let rejected = authed(
+        &api,
+        "PUT",
+        "/api/console/user-groups/Staff",
+        &alice_token,
+        Some(json!({
+            "accessed_from": [{"type": 1, "name": "Servers"}],
+            "access_to": []
+        })),
+    )
+    .await;
+    assert_eq!(rejected.status(), 400);
+    let granted = authed(
+        &api,
+        "PUT",
+        "/api/console/user-groups/Staff",
+        &alice_token,
+        Some(json!({
+            "accessed_from": [{"type": 2, "name": "alice"}],
+            "access_to": []
+        })),
+    )
+    .await;
+    assert_eq!(granted.status(), 200);
+
+    let peers = authed(
+        &api,
+        "GET",
+        "/api/peers?current=1&pageSize=100&accessible=&status=1",
+        &alice_token,
+        None,
+    )
+    .await;
+    let peers: Value = peers.json().await.unwrap();
+    assert_eq!(peers["total"], 2);
+    assert!(peers["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["id"] == "222" && row["user"] == "bob"));
+    let users = authed(
+        &api,
+        "GET",
+        "/api/users?current=1&pageSize=100&accessible=&status=1",
+        &alice_token,
+        None,
+    )
+    .await;
+    let users: Value = users.json().await.unwrap();
+    assert_eq!(users["total"], 2);
+    assert_eq!(users["data"][0]["name"], "alice");
+
+    let device_group = authed(
+        &api,
+        "POST",
+        "/api/console/device-groups",
+        &alice_token,
+        Some(json!({"name": "Dev Servers"})),
+    )
+    .await;
+    assert_eq!(device_group.status(), 200);
+    let device_grant = authed(
+        &api,
+        "PUT",
+        "/api/console/device-groups/Dev%20Servers",
+        &alice_token,
+        Some(json!({
+            "note": "lab",
+            "accessed_from": [{"type": 2, "name": "bob"}]
+        })),
+    )
+    .await;
+    assert_eq!(device_grant.status(), 200);
+    let assigned = authed(
+        &api,
+        "POST",
+        "/api/console/devices/111/assign",
+        &alice_token,
+        Some(json!({"device_group": "Dev Servers"})),
+    )
+    .await;
+    assert_eq!(assigned.status(), 200);
+
+    let bob_groups = authed(
+        &api,
+        "GET",
+        "/api/device-group/accessible?current=1&pageSize=100",
+        &bob_token,
+        None,
+    )
+    .await;
+    let bob_groups: Value = bob_groups.json().await.unwrap();
+    assert_eq!(bob_groups["total"], 1);
+    assert_eq!(bob_groups["data"][0]["name"], "Dev Servers");
+    let bob_peers = authed(
+        &api,
+        "GET",
+        "/api/peers?current=1&pageSize=100&accessible=&status=1",
+        &bob_token,
+        None,
+    )
+    .await;
+    let bob_peers: Value = bob_peers.json().await.unwrap();
+    assert!(bob_peers["data"].as_array().unwrap().iter().any(|row| {
+        row["id"] == "111" && row["device_group_name"] == "Dev Servers" && row["user"] == "alice"
+    }));
+
+    let second = login(&api, "alice", "password-1", "112", "uuid-alice-2").await;
+    assert_eq!(second.status(), 200);
+    let second: Value = second.json().await.unwrap();
+    let disabled_device = authed(
+        &api,
+        "POST",
+        "/api/console/devices/112/assign",
+        &alice_token,
+        Some(json!({"enabled": false})),
+    )
+    .await;
+    assert_eq!(disabled_device.status(), 200);
+    let denied_trust = authed(
+        &api,
+        "POST",
+        "/api/account-trust/token",
+        &token_of(&second),
+        Some(json!({"peer_id": "111"})),
+    )
+    .await;
+    assert_eq!(denied_trust.status(), 404);
+
+    let cara = register(&api, "cara", "password-3", "333", "uuid-cara").await;
+    let cara: Value = cara.json().await.unwrap();
+    let cara_peers = authed(
+        &api,
+        "GET",
+        "/api/peers?current=1&pageSize=100&accessible=&status=1",
+        &token_of(&cara),
+        None,
+    )
+    .await;
+    let cara_peers: Value = cara_peers.json().await.unwrap();
+    assert_eq!(cara_peers["total"], 1);
+    assert_eq!(cara_peers["data"][0]["id"], "333");
+
+    let forbidden = authed(
+        &api,
+        "POST",
+        "/api/console/users",
+        &bob_token,
+        Some(json!({"username": "dana", "password": "password-4"})),
+    )
+    .await;
+    assert_eq!(forbidden.status(), 403);
+    let body: Value = forbidden.json().await.unwrap();
+    assert_eq!(body["error"], "Admin only");
+
+    let last = authed(
+        &api,
+        "POST",
+        "/api/console/users/alice/status",
+        &alice_token,
+        Some(json!({"status": 0})),
+    )
+    .await;
+    assert_eq!(last.status(), 400);
+    let last: Value = last.json().await.unwrap();
+    assert_eq!(last["error"], "Last admin");
+
+    let disabled = authed(
+        &api,
+        "POST",
+        "/api/console/users/bob/status",
+        &alice_token,
+        Some(json!({"status": 0})),
+    )
+    .await;
+    assert_eq!(disabled.status(), 200);
+    let peers = authed(
+        &api,
+        "GET",
+        "/api/peers?current=1&pageSize=100&accessible=&status=1",
+        &alice_token,
+        None,
+    )
+    .await;
+    let peers: Value = peers.json().await.unwrap();
+    assert!(peers["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| row["id"] != "222"));
+    let denied = login(&api, "bob", "password-2", "222", "uuid-bob").await;
+    assert_eq!(denied.status(), 401);
+    let denied: Value = denied.json().await.unwrap();
+    assert_eq!(denied["error"], "Incorrect username or password");
+
+    let page = client().get(format!("{}/console", api.base)).send().await.unwrap();
+    assert_eq!(page.status(), 200);
+    let html = page.text().await.unwrap();
+    assert!(html.contains("Sign in"));
+    assert!(html.contains("Address books"));
+    assert!(html.contains("/api/ab/shared"));
+}
+
 impl TestApi {
     fn state_password_hash(&self, username: &str) -> String {
         let path = self.dir.path().join("hbbs-api.sqlite3");
