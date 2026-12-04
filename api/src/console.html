@@ -45,6 +45,7 @@
     <button type="button" data-panel="audit">Audit</button>
     <button type="button" data-panel="sign-in">Sign-in</button>
     <button type="button" data-panel="oidc">OIDC</button>
+    <button type="button" data-panel="relays">Relays</button>
     <button type="button" id="logout">Sign out</button>
   </nav>
   <div id="panel"></div>
@@ -145,6 +146,7 @@ function openPanel(name) {
   if (name === 'audit') return renderAudit();
   if (name === 'sign-in') return renderSignIn();
   if (name === 'oidc') return renderOidc();
+  if (name === 'relays') return renderRelays();
   return renderBooks();
 }
 
@@ -730,6 +732,38 @@ function renderOidc() {
           .catch(function (err) { setMessage(err.message); });
       });
       table.appendChild(h('tr', {}, [h('td', { text: row.name }), h('td', { text: row.issuer }), h('td', {}, [remove])]));
+    });
+    panel.appendChild(table);
+  });
+}
+
+function renderRelays() {
+  panel.textContent = '';
+  return call('GET', '/api/console/relays').then(function (data) {
+    panel.appendChild(h('p', { class: 'hint', text: 'hbbs uses this list only when it is started with -r and the same addresses, separated by commas. Saving here does not start hbbr and does not change how fast the relay runs. Restart hbbs after a change.' }));
+    const argument = h('p', { id: 'relay-argument', text: data.argument ? ('hbbs -r ' + data.argument) : 'No relays saved.' });
+    panel.appendChild(argument);
+    const form = h('form');
+    const address = h('input', { id: 'relay-address', placeholder: 'relay.example:21117' });
+    form.appendChild(h('label', { for: 'relay-address', text: 'Address' }));
+    form.appendChild(address);
+    form.appendChild(h('button', { type: 'submit', text: 'Add relay' }));
+    form.addEventListener('submit', function (event) {
+      event.preventDefault();
+      call('POST', '/api/console/relays', { address: address.value })
+        .then(function () { return renderRelays(); })
+        .catch(function (err) { setMessage(err.message); });
+    });
+    panel.appendChild(form);
+    const table = h('table');
+    (data.data || []).forEach(function (item) {
+      const remove = h('button', { type: 'button', text: 'Remove' });
+      remove.addEventListener('click', function () {
+        call('DELETE', '/api/console/relays', { address: item })
+          .then(function () { return renderRelays(); })
+          .catch(function (err) { setMessage(err.message); });
+      });
+      table.appendChild(h('tr', {}, [h('td', { text: item }), h('td', {}, [remove])]));
     });
     panel.appendChild(table);
   });

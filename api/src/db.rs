@@ -207,6 +207,10 @@ impl Db {
                 user_id INTEGER NOT NULL,
                 PRIMARY KEY (issuer, subject)
             );
+            CREATE TABLE IF NOT EXISTS relays (
+                address TEXT PRIMARY KEY COLLATE NOCASE,
+                created_at INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS login_challenges (
                 secret_hash TEXT PRIMARY KEY,
                 user_id INTEGER NOT NULL,
@@ -942,6 +946,42 @@ impl Db {
         let user = read_user_id(&tx, user_id)?;
         tx.commit().map_err(|err| err.to_string())?;
         Ok(OidcAccount::User(user))
+    }
+
+    pub(crate) fn relays(&self) -> Result<Vec<String>, String> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare("SELECT address FROM relays ORDER BY address COLLATE NOCASE")
+            .map_err(|err| err.to_string())?;
+        let rows = stmt
+            .query_map([], |row| row.get(0))
+            .map_err(|err| err.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|err| err.to_string())
+    }
+
+    pub(crate) fn insert_relay(&self, address: &str, now: i64) -> Result<(), String> {
+        let conn = self.lock()?;
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM relays", [], |row| row.get(0))
+            .map_err(|err| err.to_string())?;
+        if count >= 20 {
+            return Err("bad: Too many relays".to_owned());
+        }
+        conn.execute(
+            "INSERT INTO relays (address, created_at) VALUES (?, ?)",
+            params![address, now],
+        )
+        .map_err(|err| err.to_string())?;
+        Ok(())
+    }
+
+    pub(crate) fn delete_relay(&self, address: &str) -> Result<bool, String> {
+        let conn = self.lock()?;
+        let changed = conn
+            .execute("DELETE FROM relays WHERE address = ?", [address])
+            .map_err(|err| err.to_string())?;
+        Ok(changed > 0)
     }
 }
 

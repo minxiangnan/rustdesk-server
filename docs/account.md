@@ -242,6 +242,17 @@ LDAP is not a separate call in this client. Checking a password against a direct
 3. In the client, the sign-in dialog should show that name. Choose it, sign in at the login service, and close the browser window. The client should show the device list.
 4. Sign in again with the same login service. It should be the same account, not a second one.
 
+## Relays
+
+The Relays page stores addresses such as `relay.example:21117`. It shows the `hbbs -r` value with those addresses separated by commas, which is the form `hbbs` already accepts. Saving an address does not start `hbbr` and does not change the relay's speed. Restart `hbbs` with that `-r` value after a change. `hbbr` itself is still started the way it is today, by the operating system or by compose.
+
+### Manual test: relays
+
+1. On the Relays page, add `relay.example:21117`. The page should show `hbbs -r relay.example:21117`.
+2. Add a second address. The shown command should list both, separated by a comma.
+3. Restart hbbs with that `-r` value. A connection that needs a relay should use one of those addresses.
+4. Remove an address and restart hbbs again. The removed address should no longer be offered.
+
 ## Milestones after this one
 
 Each of these should be its own change.
@@ -251,8 +262,8 @@ Each of these should be its own change.
 3. **Strategies.** Done.
 4. **Audit.** Done.
 5. **Account 2FA and email.** Done.
-6. **OIDC.** This change. LDAP is not a client call and is not included; it would need a directory to test.
-7. **Relays.** hbbs already takes several relays with `-r`. A console can store that list. This program should not start hbbr processes; that stays an operating-system or compose concern.
+6. **OIDC.** Done. LDAP is not a client call and is not included; it would need a directory to test.
+7. **Relays.** This change.
 
 ## Not implemented, and why
 
