@@ -279,7 +279,8 @@ impl Db {
         let Some((id, current, _)) = lookup_user(&tx, username)? else {
             return Err("notfound: User not found".to_owned());
         };
-        if current && !is_admin && other_admins(&tx, id)? == 0 {
+        // A disabled admin cannot sign in, so it does not count as a remaining one.
+        if current && !is_admin && other_enabled_admins(&tx, id)? == 0 {
             return Err("bad: Last admin".to_owned());
         }
         tx.execute(
@@ -362,6 +363,7 @@ impl Db {
             .map_err(|err| err.to_string())?;
         tx.execute("DELETE FROM user_groups WHERE id = ?", [id])
             .map_err(|err| err.to_string())?;
+        drop_grants_to(&tx, 0, name)?;
         tx.commit().map_err(|err| err.to_string())?;
         Ok(())
     }
@@ -442,6 +444,7 @@ impl Db {
         .map_err(|err| err.to_string())?;
         tx.execute("DELETE FROM device_groups WHERE id = ?", [id])
             .map_err(|err| err.to_string())?;
+        drop_grants_to(&tx, 1, name)?;
         tx.commit().map_err(|err| err.to_string())?;
         Ok(())
     }
@@ -460,6 +463,7 @@ impl Db {
         let Some((id, mut user_id, mut device_group_id, mut note, mut enabled)) = current else {
             return Err("notfound: Device not found".to_owned());
         };
+        let previous_user = user_id;
         if let Some(username) = assign.user {
             let Some(found) = tx
                 .query_row(
@@ -495,6 +499,13 @@ impl Db {
             params![user_id, device_group_id, note, enabled, id],
         )
         .map_err(|err| err.to_string())?;
+        if user_id != previous_user {
+            // The old owner's session was bound to this device. Left alive, it
+            // could still ask for trust tokens in the device's name, now
+            // against the new owner's other devices.
+            tx.execute("DELETE FROM sessions WHERE device_id = ?", [id])
+                .map_err(|err| err.to_string())?;
+        }
         tx.commit().map_err(|err| err.to_string())?;
         Ok(())
     }
@@ -614,6 +625,7 @@ fn load_devices(conn: &rusqlite::Connection) -> Result<Vec<DeviceStored>, String
              FROM devices d
              JOIN users u ON u.id = d.user_id
              LEFT JOIN device_groups g ON g.id = d.device_group_id
+             WHERE d.uuid != ''
              ORDER BY d.rustdesk_id
              LIMIT 5001",
         )
@@ -664,15 +676,6 @@ fn lookup_user(
     Ok(row.map(|(id, is_admin, status)| (id, is_admin != 0, status)))
 }
 
-fn other_admins(tx: &rusqlite::Transaction<'_>, except: i64) -> Result<i64, String> {
-    tx.query_row(
-        "SELECT COUNT(*) FROM users WHERE is_admin != 0 AND id != ?",
-        [except],
-        |row| row.get(0),
-    )
-    .map_err(|err| err.to_string())
-}
-
 fn other_enabled_admins(tx: &rusqlite::Transaction<'_>, except: i64) -> Result<i64, String> {
     tx.query_row(
         "SELECT COUNT(*) FROM users WHERE is_admin != 0 AND status != 0 AND id != ?",
@@ -698,6 +701,47 @@ fn device_group_id_tx(tx: &rusqlite::Transaction<'_>, name: &str) -> Result<Opti
     )
     .optional()
     .map_err(|err| err.to_string())
+}
+
+/// Access entries name their target. When a group is deleted, the entries that
+/// point at it go too. Left behind, they would grant access to any later group
+/// of the same name and make every group that still listed it fail to save.
+fn drop_grants_to(tx: &rusqlite::Transaction<'_>, kind: i64, name: &str) -> Result<(), String> {
+    for (table, columns) in [
+        ("user_groups", &["accessed_from", "access_to"][..]),
+        ("device_groups", &["accessed_from"][..]),
+    ] {
+        for column in columns {
+            let mut stmt = tx
+                .prepare(&format!("SELECT id, {column} FROM {table}"))
+                .map_err(|err| err.to_string())?;
+            let rows = stmt
+                .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))
+                .map_err(|err| err.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|err| err.to_string())?;
+            drop(stmt);
+            for (id, raw) in rows {
+                let Ok(grants) = access::grants_from_json(&raw) else {
+                    continue;
+                };
+                let kept: Vec<Grant> = grants
+                    .iter()
+                    .filter(|grant| !(grant.kind == kind && grant.name.eq_ignore_ascii_case(name)))
+                    .cloned()
+                    .collect();
+                if kept.len() == grants.len() {
+                    continue;
+                }
+                tx.execute(
+                    &format!("UPDATE {table} SET {column} = ? WHERE id = ?"),
+                    params![access::grants_to_json(&kept)?, id],
+                )
+                .map_err(|err| err.to_string())?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn resolve_grants(

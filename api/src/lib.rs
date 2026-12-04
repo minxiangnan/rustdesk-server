@@ -168,6 +168,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/account-trust/token", post(http::trust_token))
         .route("/api/account-trust/verify", post(http::trust_verify))
         .route("/api/account-trust/setting", post(http::trust_setting))
+        .fallback(http::not_found)
         .layer(DefaultBodyLimit::max(1_100_000))
         .with_state(state)
 }
@@ -211,6 +212,13 @@ pub fn bootstrap_admin(
 
 pub async fn serve(config: ServeConfig) -> Result<(), String> {
     let state = AppState::open(&config.data_dir, config.allow_register, config.trust_proxy)?;
+    if state.inner.db.user_count()? == 0 {
+        log::warn!(
+            "there is no account yet: the first caller of /api/register becomes the admin. \
+             Set HBBS_API_ADMIN_USER and HBBS_API_ADMIN_PASSWORD, or run `hbbs-api user add --admin`, \
+             before this port is reachable from outside"
+        );
+    }
     let app = router(state);
     let listener = tokio::net::TcpListener::bind(&config.listen)
         .await
@@ -226,8 +234,34 @@ pub async fn serve(config: ServeConfig) -> Result<(), String> {
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
+    .with_graceful_shutdown(shutdown_signal())
     .await
     .map_err(|err| err.to_string())
+}
+
+/// In the image this process is PID 1, and the kernel does not apply the
+/// default action of SIGTERM to PID 1. Without a handler `docker stop` waited
+/// out its timeout and killed the process with requests in flight.
+async fn shutdown_signal() {
+    let interrupt = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut stream) => {
+                stream.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = interrupt => {}
+        _ = terminate => {}
+    }
+    log::info!("hbbs-api shutting down");
 }
 
 pub fn add_user(data_dir: &Path, username: &str, password: &str, admin: bool) -> Result<(), String> {

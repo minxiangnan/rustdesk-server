@@ -7,6 +7,16 @@ use crate::trust::valid_id;
 const LOGIN_WINDOW_SECS: i64 = 15 * 60;
 const LOGIN_MAX_FAILURES: i64 = 8;
 
+/// A session lasts this long after it was last used. A signed-in device that
+/// keeps running keeps its session: same-account trust is checked with the
+/// controlled device's own session, so a fixed 30 day life made an unattended
+/// machine stop accepting its owner a month after sign-in, with no message.
+pub(crate) const SESSION_TTL_SECS: i64 = 30 * 24 * 60 * 60;
+
+/// The uuid of a device row whose device has signed out. A real uuid is never
+/// empty, so every lookup by id and uuid misses such a row.
+pub(crate) const UNBOUND_UUID: &str = "";
+
 pub struct Db {
     conn: std::sync::Mutex<Connection>,
 }
@@ -86,6 +96,8 @@ impl Db {
                 expires_at INTEGER NOT NULL,
                 created_at INTEGER NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS sessions_expires ON sessions(expires_at);
+            CREATE INDEX IF NOT EXISTS sessions_device ON sessions(device_id);
             CREATE TABLE IF NOT EXISTS address_books (
                 user_id INTEGER PRIMARY KEY,
                 data TEXT NOT NULL,
@@ -309,6 +321,13 @@ impl Db {
                 .map_err(|err| err.to_string())?;
             }
             _ => {
+                // A row only matters inside its window. Without this the table
+                // kept one row per failed key for ever.
+                conn.execute(
+                    "DELETE FROM login_attempts WHERE window_start <= ?",
+                    [now.saturating_sub(LOGIN_WINDOW_SECS)],
+                )
+                .map_err(|err| err.to_string())?;
                 conn.execute(
                     "INSERT INTO login_attempts (key, failures, window_start) VALUES (?, 1, ?)
                      ON CONFLICT(key) DO UPDATE SET failures = 1, window_start = excluded.window_start",
@@ -350,21 +369,24 @@ impl Db {
                 .optional()
                 .map_err(|err| err.to_string())?;
             let id = if let Some((id, owner, stored_uuid)) = existing {
-                if stored_uuid != uuid {
+                // An empty uuid is a device that signed out. Its row is kept so
+                // that what an admin set on it (disabled, group, strategy,
+                // note) is still there when the id signs in again.
+                if stored_uuid != UNBOUND_UUID && stored_uuid != uuid {
                     return Ok(FinishLogin::IdTaken);
                 }
                 if owner == user_id {
                     tx.execute(
-                        "UPDATE devices SET user_id = ?, info = ?, last_seen = ? WHERE id = ?",
-                        params![user_id, info, now, id],
+                        "UPDATE devices SET user_id = ?, uuid = ?, info = ?, last_seen = ? WHERE id = ?",
+                        params![user_id, uuid, info, now, id],
                     )
                     .map_err(|err| err.to_string())?;
                 } else {
                     tx.execute(
                         "UPDATE devices
-                         SET user_id = ?, info = ?, last_seen = ?, trust_enabled = 1
+                         SET user_id = ?, uuid = ?, info = ?, last_seen = ?, trust_enabled = 1
                          WHERE id = ?",
-                        params![user_id, info, now, id],
+                        params![user_id, uuid, info, now, id],
                     )
                     .map_err(|err| err.to_string())?;
                 }
@@ -400,6 +422,7 @@ impl Db {
         let conn = self.lock()?;
         conn.execute("DELETE FROM sessions WHERE expires_at < ?", [now])
             .map_err(|err| err.to_string())?;
+        renew_sessions(&conn, "token_hash = ?1", token_hash, now)?;
         conn.query_row(
             "SELECT s.user_id, s.device_id, u.username, u.is_admin, u.status, u.display_name,
                     d.rustdesk_id
@@ -424,9 +447,14 @@ impl Db {
         .map_err(|err| err.to_string())
     }
 
+    /// Signing out unbinds the device: its sessions go and its uuid is
+    /// cleared, so it drops out of every list, heartbeat, and trust check.
+    /// The row stays. Deleting it let a device an admin had disabled come back
+    /// enabled, and with no group or strategy, by signing out and in again.
     pub fn logout(&self, token_hash: &str) -> Result<(), String> {
-        let conn = self.lock()?;
-        let device: Option<Option<i64>> = conn
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(|err| err.to_string())?;
+        let device: Option<Option<i64>> = tx
             .query_row(
                 "SELECT device_id FROM sessions WHERE token_hash = ?",
                 [token_hash],
@@ -434,18 +462,25 @@ impl Db {
             )
             .optional()
             .map_err(|err| err.to_string())?;
-        conn.execute("DELETE FROM sessions WHERE token_hash = ?", [token_hash])
+        tx.execute("DELETE FROM sessions WHERE token_hash = ?", [token_hash])
             .map_err(|err| err.to_string())?;
         if let Some(Some(device_id)) = device {
-            conn.execute("DELETE FROM sessions WHERE device_id = ?", [device_id])
+            tx.execute("DELETE FROM sessions WHERE device_id = ?", [device_id])
                 .map_err(|err| err.to_string())?;
-            conn.execute("DELETE FROM devices WHERE id = ?", [device_id])
-                .map_err(|err| err.to_string())?;
+            tx.execute(
+                "UPDATE devices SET uuid = ? WHERE id = ?",
+                params![UNBOUND_UUID, device_id],
+            )
+            .map_err(|err| err.to_string())?;
         }
+        tx.commit().map_err(|err| err.to_string())?;
         Ok(())
     }
 
     pub fn touch(&self, rustdesk_id: &str, uuid: &str, now: i64) -> Result<bool, String> {
+        if uuid == UNBOUND_UUID {
+            return Ok(false);
+        }
         let conn = self.lock()?;
         let changed = conn
             .execute(
@@ -453,6 +488,15 @@ impl Db {
                 params![now, rustdesk_id, uuid],
             )
             .map_err(|err| err.to_string())?;
+        if changed == 1 {
+            // The heartbeat is the only call an idle, unattended device makes.
+            renew_sessions(
+                &conn,
+                "device_id = (SELECT id FROM devices WHERE rustdesk_id = ?1)",
+                rustdesk_id,
+                now,
+            )?;
+        }
         Ok(changed == 1)
     }
 
@@ -463,6 +507,9 @@ impl Db {
         hostname: &str,
         now: i64,
     ) -> Result<bool, String> {
+        if uuid == UNBOUND_UUID {
+            return Ok(false);
+        }
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(|err| err.to_string())?;
         let existing: Option<(i64, String)> = tx
@@ -538,7 +585,8 @@ impl Db {
             .query_row(
                 "SELECT a.user_id, b.user_id, a.trust_enabled, b.trust_enabled, a.enabled, b.enabled
                  FROM devices a, devices b
-                 WHERE a.rustdesk_id = ? AND b.rustdesk_id = ?",
+                 WHERE a.rustdesk_id = ? AND b.rustdesk_id = ?
+                   AND a.uuid != '' AND b.uuid != ''",
                 params![from_id, to_id],
                 |row| {
                     Ok((
@@ -1193,6 +1241,26 @@ fn ensure_columns(conn: &Connection) -> Result<(), String> {
         "access_to",
         "TEXT NOT NULL DEFAULT '[]'",
     )?;
+    Ok(())
+}
+
+/// Pushes a live session's end back to a full life once half of it is gone.
+/// Writing only then keeps this to one write per session every two weeks.
+/// An expired session is never brought back.
+fn renew_sessions(conn: &Connection, filter: &str, value: &str, now: i64) -> Result<(), String> {
+    conn.execute(
+        &format!(
+            "UPDATE sessions SET expires_at = ?2
+             WHERE {filter} AND expires_at >= ?3 AND expires_at < ?4"
+        ),
+        params![
+            value,
+            now.saturating_add(SESSION_TTL_SECS),
+            now,
+            now.saturating_add(SESSION_TTL_SECS / 2)
+        ],
+    )
+    .map_err(|err| err.to_string())?;
     Ok(())
 }
 
