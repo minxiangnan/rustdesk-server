@@ -8,6 +8,8 @@
 
 [**Configuration & environment variables**](docs/environment-variables.md)
 
+[**Accounts and same-account trust**](docs/account.md)
+
 [**FAQ**](https://github.com/rustdesk/rustdesk/wiki/FAQ)
 
 [**How to migrate OSS to Pro**](https://rustdesk.com/docs/en/self-host/rustdesk-server-pro/installscript/#convert-from-open-source)
@@ -30,6 +32,8 @@ Three executables will be generated in target/release.
 - hbbs - RustDesk ID/Rendezvous server
 - hbbr - RustDesk relay server
 - rustdesk-utils - RustDesk CLI utilities
+
+The account API is a separate crate. Build it with `cargo build --release --manifest-path api/Cargo.toml`. See [docs/account.md](docs/account.md).
 
 You can find updated binaries on the [Releases](https://github.com/rustdesk/rustdesk-server/releases) page.
 

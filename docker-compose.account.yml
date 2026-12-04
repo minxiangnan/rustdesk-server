@@ -1,0 +1,36 @@
+# hbbs, hbbr, and the account API. 21114 is published on localhost only.
+# Put HTTPS in front of it. See docs/account.md.
+services:
+  hbbs:
+    image: rustdesk/rustdesk-server:latest
+    command: hbbs -r ${RELAY_HOST:?set RELAY_HOST to your DDNS name}:21117
+    volumes:
+      - ./data:/root
+    ports:
+      - 21115:21115
+      - 21116:21116
+      - 21116:21116/udp
+    depends_on:
+      - hbbr
+    restart: unless-stopped
+  hbbr:
+    image: rustdesk/rustdesk-server:latest
+    command: hbbr
+    volumes:
+      - ./data:/root
+    ports:
+      - 21117:21117
+    restart: unless-stopped
+  hbbs-api:
+    build:
+      context: .
+      dockerfile: api/Dockerfile
+    command: ["--listen", "0.0.0.0:21114", "--data-dir", "/data"]
+    ports:
+      - "127.0.0.1:21114:21114"
+    volumes:
+      - ./data:/data
+    environment:
+      HBBS_API_DATA: /data
+      HBBS_API_ALLOW_REGISTER: "0"
+    restart: unless-stopped
