@@ -16,6 +16,7 @@ mod http;
 mod oidc;
 mod org;
 mod password;
+mod relays;
 mod second_factor;
 pub mod totp;
 mod strategy;
@@ -86,6 +87,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/oidc/auth-query", get(oidc::query))
         .route("/api/oidc/callback", get(oidc::callback))
         .route("/api/console/oidc", get(oidc::list).post(oidc::save))
+        .route(
+            "/api/console/relays",
+            get(relays::list).post(relays::add).delete(relays::delete),
+        )
         .route("/api/console/oidc/:name", delete(oidc::delete))
         .route("/api/logout", post(http::logout))
         .route("/api/currentUser", post(http::current_user))

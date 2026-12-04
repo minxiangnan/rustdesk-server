@@ -1535,6 +1535,81 @@ async fn email_code_is_sent_and_accepted_once() {
 }
 
 #[tokio::test]
+async fn relay_list_is_the_hbbs_argument() {
+    let api = spawn(true).await;
+    let alice = register(&api, "alice", "password-1", "111", "uuid-alice").await;
+    let alice: Value = alice.json().await.unwrap();
+    let token = token_of(&alice);
+    let missing_port = authed(
+        &api,
+        "POST",
+        "/api/console/relays",
+        &token,
+        Some(json!({"address": "relay.example"})),
+    )
+    .await;
+    assert_eq!(missing_port.status(), 400);
+    let with_scheme = authed(
+        &api,
+        "POST",
+        "/api/console/relays",
+        &token,
+        Some(json!({"address": "https://relay.example:21117"})),
+    )
+    .await;
+    assert_eq!(with_scheme.status(), 400);
+    let added = authed(
+        &api,
+        "POST",
+        "/api/console/relays",
+        &token,
+        Some(json!({"address": "relay.example:21117"})),
+    )
+    .await;
+    assert_eq!(added.status(), 200);
+    let second = authed(
+        &api,
+        "POST",
+        "/api/console/relays",
+        &token,
+        Some(json!({"address": "10.1.2.3:21117"})),
+    )
+    .await;
+    assert_eq!(second.status(), 200);
+    let duplicate = authed(
+        &api,
+        "POST",
+        "/api/console/relays",
+        &token,
+        Some(json!({"address": "relay.example:21117"})),
+    )
+    .await;
+    assert_eq!(duplicate.status(), 409);
+    let listed = authed(&api, "GET", "/api/console/relays", &token, None).await;
+    let listed: Value = listed.json().await.unwrap();
+    assert_eq!(
+        listed["argument"],
+        "10.1.2.3:21117,relay.example:21117"
+    );
+    let removed = authed(
+        &api,
+        "DELETE",
+        "/api/console/relays",
+        &token,
+        Some(json!({"address": "10.1.2.3:21117"})),
+    )
+    .await;
+    assert_eq!(removed.status(), 200);
+    let listed = authed(&api, "GET", "/api/console/relays", &token, None).await;
+    let listed: Value = listed.json().await.unwrap();
+    assert_eq!(listed["argument"], "relay.example:21117");
+    let bob = register(&api, "bob", "password-1", "222", "uuid-bob").await;
+    let bob: Value = bob.json().await.unwrap();
+    let denied = authed(&api, "GET", "/api/console/relays", &token_of(&bob), None).await;
+    assert_eq!(denied.status(), 403);
+}
+
+#[tokio::test]
 async fn oidc_sign_in_creates_its_own_account() {
     let api = spawn(true).await;
     let alice = register(&api, "alice", "password-1", "111", "uuid-alice").await;
