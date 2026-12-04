@@ -265,6 +265,10 @@ impl Db {
         }
         tx.execute("UPDATE users SET status = ? WHERE id = ?", params![status, id])
             .map_err(|err| err.to_string())?;
+        if status == 0 {
+            tx.execute("DELETE FROM sessions WHERE user_id = ?", [id])
+                .map_err(|err| err.to_string())?;
+        }
         tx.commit().map_err(|err| err.to_string())?;
         Ok(())
     }
@@ -288,8 +292,9 @@ impl Db {
     }
 
     pub(crate) fn set_password_hash(&self, username: &str, password_hash: &str) -> Result<(), String> {
-        let conn = self.lock()?;
-        let changed = conn
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(|err| err.to_string())?;
+        let changed = tx
             .execute(
                 "UPDATE users SET password_hash = ? WHERE username = ?",
                 params![password_hash, username],
@@ -298,6 +303,12 @@ impl Db {
         if changed == 0 {
             return Err("notfound: User not found".to_owned());
         }
+        tx.execute(
+            "DELETE FROM sessions WHERE user_id = (SELECT id FROM users WHERE username = ?)",
+            [username],
+        )
+        .map_err(|err| err.to_string())?;
+        tx.commit().map_err(|err| err.to_string())?;
         Ok(())
     }
 

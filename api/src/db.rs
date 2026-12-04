@@ -37,6 +37,12 @@ pub enum FinishLogin {
     IdTaken,
 }
 
+pub(crate) enum Consume {
+    Spent,
+    Gone,
+    Replayed,
+}
+
 impl Db {
     pub fn open(path: &Path) -> Result<Self, String> {
         if let Some(parent) = path.parent() {
@@ -754,6 +760,62 @@ impl Db {
         Ok(())
     }
 
+    /// Deletes the challenge. For an authenticator code, also records the time
+    /// step so the same code cannot open another challenge.
+    pub(crate) fn consume_challenge(
+        &self,
+        secret_hash: &str,
+        now: i64,
+        totp_step: Option<i64>,
+    ) -> Result<Consume, String> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|err| err.to_string())?;
+        let row: Option<(i64, i64)> = tx
+            .query_row(
+                "SELECT user_id, expires_at FROM login_challenges WHERE secret_hash = ?",
+                [secret_hash],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|err| err.to_string())?;
+        let Some((user_id, expires_at)) = row else {
+            return Ok(Consume::Gone);
+        };
+        if expires_at < now {
+            tx.execute(
+                "DELETE FROM login_challenges WHERE secret_hash = ?",
+                [secret_hash],
+            )
+            .map_err(|err| err.to_string())?;
+            tx.commit().map_err(|err| err.to_string())?;
+            return Ok(Consume::Gone);
+        }
+        if let Some(step) = totp_step {
+            let advanced = tx
+                .execute(
+                    "UPDATE users SET totp_last_step = ? WHERE id = ? AND totp_last_step < ?",
+                    params![step, user_id, step],
+                )
+                .map_err(|err| err.to_string())?;
+            if advanced == 0 {
+                return Ok(Consume::Replayed);
+            }
+        }
+        let deleted = tx
+            .execute(
+                "DELETE FROM login_challenges WHERE secret_hash = ?",
+                [secret_hash],
+            )
+            .map_err(|err| err.to_string())?;
+        if deleted != 1 {
+            return Ok(Consume::Gone);
+        }
+        tx.commit().map_err(|err| err.to_string())?;
+        Ok(Consume::Spent)
+    }
+
     pub(crate) fn oidc_names(&self) -> Result<Vec<String>, String> {
         let conn = self.lock()?;
         let mut stmt = conn
@@ -1099,6 +1161,12 @@ fn ensure_columns(conn: &Connection) -> Result<(), String> {
     add_column(conn, "users", "totp_pending", "TEXT NOT NULL DEFAULT ''")?;
     add_column(conn, "users", "email", "TEXT NOT NULL DEFAULT ''")?;
     add_column(conn, "users", "email_login", "INTEGER NOT NULL DEFAULT 0")?;
+    add_column(
+        conn,
+        "users",
+        "totp_last_step",
+        "INTEGER NOT NULL DEFAULT -1",
+    )?;
     add_column(
         conn,
         "users",
