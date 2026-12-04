@@ -8,7 +8,7 @@ This is a clean-room account service for the open-source RustDesk client. RustDe
 
 - Username and password accounts. The first account is the admin. There is no default password.
 - A device is bound when that account logs in on it. Logging out removes it from the other devices' lists.
-- The existing client **Accessible devices** tab lists those devices. `GET /api/users` and `GET /api/peers` return the caller's own account only.
+- The existing client **Accessible devices** tab lists the caller's devices, plus devices an access rule grants. With no rule, `GET /api/users` and `GET /api/peers` still return only the caller, including when that caller is the admin.
 - The green online dot is still hbbs answering `OnlineRequest`. `status: 1` in the API means the device is enabled, which is what the client already expects. It is not the online dot.
 - The legacy address book (`GET`/`POST /api/ab`) is still stored per account. The first call to `POST /api/ab/personal` copies it into My address book when that book is empty, then the client uses the shared-book API. See [Shared address books](#shared-address-books).
 - Devices on the same account can connect without the remote password when the controlled device allows it. That switch is on after login until the user turns it off.
@@ -152,12 +152,39 @@ The shared-book password is read from `--password-file` only. Groups are admin-o
 4. Add a full-control group rule and a read-only user rule for the same person. The user rule should win.
 5. Turn the API off. The address book should show the last error instead of a password prompt from this feature. Connecting to a device still uses the normal prompt.
 
+## Web console
+
+Open `http://127.0.0.1:21114/console` on the API port and sign in as an admin. The page is served by `hbbs-api`. The token stays in the browser tab's session storage and is sent as `Authorization: Bearer`. A non-admin gets `Admin only`.
+
+The console can add users, set a password, disable an account, and refuse to disable or demote the last admin. It can add user groups and device groups, put users in a user group, and assign a device to a user, a device group, a note, or disabled. Disabling a device hides it from the client lists and turns off same-account trust for that device until it is enabled again.
+
+Access follows the public console docs, not a copied schema:
+
+- A user group's **accessed-from** list says who can see that group's members' devices. Type 0 is a user group. Type 2 is a user.
+- A user group's **access-to** list says what its members can see. Type 0 is a user group. Type 1 is a device group.
+- A device group's **accessed-from** list uses type 0 and type 2.
+
+Being in a group does not share anything by itself. A grant is one step: Staff can see Servers, and Servers can see a third group, does not let Staff see that third group. Names are matched without regard to case. The client device-group list is `GET /api/device-group/accessible` and returns `{total, data:[{name}]}`.
+
+The address-book section creates a shared book owned by the signed-in admin and edits rules through the same `/api/ab/shared` calls the client uses. Personal books are not listed. An explicit rule on the admin still wins over the admin's default full control.
+
+Assigning a device to another user moves it in these lists. The next login on that device sets the owner back to the account that logged in. The device group and note stay.
+
+### Manual test: web console
+
+1. Create the first account and open `/console`. Sign in. The users page should list that account and no password.
+2. Add a second user and sign that user in on a second client. The first client's Accessible devices tab should show only the first account.
+3. Create a user group, add the second user, and set "Users who can access these users" to the first account. The first client should then show the second device. A third account with no rule should still see only itself.
+4. Create a device group, assign the first device to it, and set "Users who can access" to the second account. The second client should show that device under the group name.
+5. Disable the second user. That user's login should fail with the same incorrect-password error, and the device should leave the first client's list. Disabling the last admin should be refused.
+6. In Address books, add a shared book and a read-only rule for the second user. That user should see the book in the client and be unable to add a device.
+
 ## Milestones after this one
 
 Each of these should be its own change.
 
-1. **Shared address books.** This change.
-2. **Web console.** Same port 21114: users, user groups, devices, device groups, and which groups can reach each other. The client already calls `GET /api/device-group/accessible` and ignores a 404.
+1. **Shared address books.** Done.
+2. **Web console.** This change.
 3. **Strategies.** One effective strategy per device. The public docs put the device above the user, and the user above the device group. The client already applies `strategy.config_options` from the heartbeat and already refuses the dangerous keys.
 4. **Audit.** The client posts `/api/audit/{type}` for connections, file transfer, and alarms, and retries for about two minutes because a Pro server remembers the nonce for five minutes. Store them, answer 2xx, and expire them. Console actions are written by the server itself. The docs describe a retention period, with 0 meaning keep forever.
 5. **Account 2FA and email.** The login UI already handles `tfa_check`, `email_check`, and `verificationCode`. TOTP can be added on the account. Email needs SMTP that the operator configures; without it there is nothing to send.

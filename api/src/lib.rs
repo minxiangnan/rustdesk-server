@@ -8,8 +8,11 @@ mod ab;
 mod ab_cmd;
 mod ab_db;
 mod ab_http;
+mod access;
+mod console;
 mod db;
 mod http;
+mod org;
 mod password;
 mod trust;
 
@@ -78,6 +81,35 @@ pub fn router(state: AppState) -> Router {
         .route("/api/currentUser", post(http::current_user))
         .route("/api/users", get(http::users))
         .route("/api/peers", get(http::peers))
+        .route("/api/device-group/accessible", get(http::accessible_device_groups))
+        .route("/console", get(console::page))
+        .route("/api/console/users", get(console::users).post(console::user_add))
+        .route("/api/console/users/:name/status", post(console::user_status))
+        .route("/api/console/users/:name/password", post(console::user_password))
+        .route("/api/console/users/:name/admin", post(console::user_admin))
+        .route("/api/console/user-groups", get(console::user_groups).post(console::user_group_add))
+        .route(
+            "/api/console/user-groups/:name/members/:username",
+            delete(console::member_remove),
+        )
+        .route(
+            "/api/console/user-groups/:name/members",
+            post(console::member_add),
+        )
+        .route(
+            "/api/console/user-groups/:name",
+            put(console::user_group_update).delete(console::user_group_delete),
+        )
+        .route(
+            "/api/console/device-groups",
+            get(console::device_groups).post(console::device_group_add),
+        )
+        .route(
+            "/api/console/device-groups/:name",
+            put(console::device_group_update).delete(console::device_group_delete),
+        )
+        .route("/api/console/devices", get(console::devices))
+        .route("/api/console/devices/:id/assign", post(console::device_assign))
         .route("/api/heartbeat", post(http::heartbeat))
         .route("/api/sysinfo", post(http::sysinfo))
         .route("/api/ab", get(http::ab_get).post(http::ab_post))

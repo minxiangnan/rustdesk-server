@@ -32,13 +32,6 @@ pub struct Session {
     pub rustdesk_id: Option<String>,
 }
 
-#[derive(Debug, Clone)]
-pub struct PeerRow {
-    pub rustdesk_id: String,
-    pub info: String,
-    pub username: String,
-}
-
 pub enum FinishLogin {
     Ok,
     IdTaken,
@@ -75,6 +68,9 @@ impl Db {
                 info TEXT NOT NULL DEFAULT '{}',
                 last_seen INTEGER,
                 trust_enabled INTEGER NOT NULL DEFAULT 1,
+                note TEXT NOT NULL DEFAULT '',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                device_group_id INTEGER,
                 created_at INTEGER NOT NULL
             );
             CREATE TABLE IF NOT EXISTS sessions (
@@ -102,6 +98,16 @@ impl Db {
             CREATE TABLE IF NOT EXISTS user_groups (
                 id INTEGER PRIMARY KEY,
                 name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+                note TEXT NOT NULL DEFAULT '',
+                accessed_from TEXT NOT NULL DEFAULT '[]',
+                access_to TEXT NOT NULL DEFAULT '[]',
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS device_groups (
+                id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+                note TEXT NOT NULL DEFAULT '',
+                accessed_from TEXT NOT NULL DEFAULT '[]',
                 created_at INTEGER NOT NULL
             );
             CREATE TABLE IF NOT EXISTS user_group_members (
@@ -152,6 +158,7 @@ impl Db {
             ",
         )
         .map_err(|err| err.to_string())?;
+        ensure_columns(&conn)?;
         Ok(Self {
             conn: std::sync::Mutex::new(conn),
         })
@@ -369,41 +376,6 @@ impl Db {
         Ok(())
     }
 
-    pub fn peers(&self, user_id: i64, limit: i64, offset: i64) -> Result<(i64, Vec<PeerRow>), String> {
-        let conn = self.lock()?;
-        let total: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM devices WHERE user_id = ?",
-                [user_id],
-                |row| row.get(0),
-            )
-            .map_err(|err| err.to_string())?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT d.rustdesk_id, d.info, u.username
-                 FROM devices d
-                 JOIN users u ON u.id = d.user_id
-                 WHERE d.user_id = ?
-                 ORDER BY d.rustdesk_id
-                 LIMIT ? OFFSET ?",
-            )
-            .map_err(|err| err.to_string())?;
-        let rows = stmt
-            .query_map(params![user_id, limit, offset], |row| {
-                Ok(PeerRow {
-                    rustdesk_id: row.get(0)?,
-                    info: row.get(1)?,
-                    username: row.get(2)?,
-                })
-            })
-            .map_err(|err| err.to_string())?;
-        let mut peers = Vec::new();
-        for row in rows {
-            peers.push(row.map_err(|err| err.to_string())?);
-        }
-        Ok((total, peers))
-    }
-
     pub fn touch(&self, rustdesk_id: &str, uuid: &str, now: i64) -> Result<bool, String> {
         let conn = self.lock()?;
         let changed = conn
@@ -493,19 +465,32 @@ impl Db {
             return Ok(false);
         }
         let conn = self.lock()?;
-        let row: Option<(i64, i64, i64, i64)> = conn
+        let row: Option<(i64, i64, i64, i64, i64, i64)> = conn
             .query_row(
-                "SELECT a.user_id, b.user_id, a.trust_enabled, b.trust_enabled
+                "SELECT a.user_id, b.user_id, a.trust_enabled, b.trust_enabled, a.enabled, b.enabled
                  FROM devices a, devices b
                  WHERE a.rustdesk_id = ? AND b.rustdesk_id = ?",
                 params![from_id, to_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
             )
             .optional()
             .map_err(|err| err.to_string())?;
         Ok(match row {
-            Some((from_user, to_user, from_on, to_on)) => {
-                from_user == to_user && from_on != 0 && to_on != 0
+            Some((from_user, to_user, from_on, to_on, from_enabled, to_enabled)) => {
+                from_user == to_user
+                    && from_on != 0
+                    && to_on != 0
+                    && from_enabled != 0
+                    && to_enabled != 0
             }
             None => false,
         })
@@ -534,6 +519,42 @@ impl Db {
     }
 }
 
+fn ensure_columns(conn: &Connection) -> Result<(), String> {
+    add_column(conn, "devices", "note", "TEXT NOT NULL DEFAULT ''")?;
+    add_column(conn, "devices", "enabled", "INTEGER NOT NULL DEFAULT 1")?;
+    add_column(conn, "devices", "device_group_id", "INTEGER")?;
+    add_column(conn, "user_groups", "note", "TEXT NOT NULL DEFAULT ''")?;
+    add_column(
+        conn,
+        "user_groups",
+        "accessed_from",
+        "TEXT NOT NULL DEFAULT '[]'",
+    )?;
+    add_column(
+        conn,
+        "user_groups",
+        "access_to",
+        "TEXT NOT NULL DEFAULT '[]'",
+    )?;
+    Ok(())
+}
+
+fn add_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<(), String> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(|err| err.to_string())?;
+    let names = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|err| err.to_string())?;
+    for name in names {
+        if name.map_err(|err| err.to_string())? == column {
+            return Ok(());
+        }
+    }
+    conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))
+        .map_err(|err| err.to_string())
+}
+
 fn read_user(row: &rusqlite::Row<'_>) -> rusqlite::Result<User> {
     Ok(User {
         id: row.get(0)?,
@@ -543,4 +564,59 @@ fn read_user(row: &rusqlite::Row<'_>) -> rusqlite::Result<User> {
         status: row.get(4)?,
         display_name: row.get(5)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_database_gains_device_and_group_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hbbs-api.sqlite3");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE devices (
+                    id INTEGER PRIMARY KEY,
+                    user_id INTEGER NOT NULL,
+                    rustdesk_id TEXT NOT NULL UNIQUE,
+                    uuid TEXT NOT NULL,
+                    info TEXT NOT NULL DEFAULT '{}',
+                    last_seen INTEGER,
+                    trust_enabled INTEGER NOT NULL DEFAULT 1,
+                    created_at INTEGER NOT NULL
+                );
+                INSERT INTO devices (user_id, rustdesk_id, uuid, info, created_at)
+                VALUES (1, '1', 'u', '{}', 1);
+                CREATE TABLE user_groups (
+                    id INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+                    created_at INTEGER NOT NULL
+                );
+                INSERT INTO user_groups (name, created_at) VALUES ('ops', 1);
+                ",
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let conn = db.lock().unwrap();
+        let enabled: i64 = conn
+            .query_row("SELECT enabled FROM devices", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(enabled, 1);
+        let note: String = conn
+            .query_row("SELECT note FROM devices", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(note, "");
+        let access: String = conn
+            .query_row("SELECT accessed_from FROM user_groups", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(access, "[]");
+        let groups: i64 = conn
+            .query_row("SELECT COUNT(*) FROM device_groups", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(groups, 0);
+    }
 }
