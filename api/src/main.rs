@@ -28,6 +28,14 @@ fn run() -> Result<(), String> {
         args.remove(0);
         return user_command(&data_dir, &mut args);
     }
+    if args.first().map(String::as_str) == Some("ab") {
+        args.remove(0);
+        return hbbs_api::ab_command(&data_dir, &mut args);
+    }
+    if args.first().map(String::as_str) == Some("group") {
+        args.remove(0);
+        return hbbs_api::group_command(&data_dir, &mut args);
+    }
     let listen = take_value(&mut args, "--listen")?.unwrap_or_else(|| "0.0.0.0:21114".to_owned());
     if !args.is_empty() {
         return Err(format!("unknown arguments: {}", args.join(" ")));
@@ -133,6 +141,15 @@ hbbs-api user add --name NAME [--admin] [--data-dir DIR] [--password-file PATH]
 
   The password comes from --password-file, HBBS_API_PASSWORD, or a pipe.
   It is never a command argument. The first user is an admin.
+
+hbbs-api ab personal --user NAME [--data-dir DIR]
+hbbs-api ab add --name NAME --owner NAME [--note TEXT] [--password-file PATH]
+hbbs-api ab rule add --guid GUID --type user|group|everyone [--user NAME] [--group NAME] --permission ro|rw|full
+hbbs-api group add --name NAME
+hbbs-api group member add --group NAME --user NAME
+
+  These talk to the database in DIR. A shared-book password comes from
+  --password-file only. User, group, then everyone: a more specific rule wins.
 "
     );
 }

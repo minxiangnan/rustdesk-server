@@ -99,6 +99,56 @@ impl Db {
                 window_start INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS devices_user ON devices(user_id);
+            CREATE TABLE IF NOT EXISTS user_groups (
+                id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS user_group_members (
+                group_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                PRIMARY KEY (group_id, user_id)
+            );
+            CREATE INDEX IF NOT EXISTS user_group_members_user ON user_group_members(user_id);
+            CREATE TABLE IF NOT EXISTS ab_books (
+                id INTEGER PRIMARY KEY,
+                guid TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL COLLATE NOCASE,
+                owner_id INTEGER NOT NULL,
+                personal INTEGER NOT NULL DEFAULT 0,
+                note TEXT NOT NULL DEFAULT '',
+                password TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS ab_books_one_personal ON ab_books(owner_id) WHERE personal = 1;
+            CREATE UNIQUE INDEX IF NOT EXISTS ab_books_shared_name ON ab_books(name) WHERE personal = 0;
+            CREATE TABLE IF NOT EXISTS ab_rules (
+                id INTEGER PRIMARY KEY,
+                guid TEXT NOT NULL UNIQUE,
+                book_id INTEGER NOT NULL,
+                rule_type TEXT NOT NULL,
+                user_id INTEGER,
+                group_id INTEGER,
+                permission INTEGER NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS ab_rules_user ON ab_rules(book_id, user_id) WHERE rule_type = 'user';
+            CREATE UNIQUE INDEX IF NOT EXISTS ab_rules_group ON ab_rules(book_id, group_id) WHERE rule_type = 'group';
+            CREATE UNIQUE INDEX IF NOT EXISTS ab_rules_everyone ON ab_rules(book_id) WHERE rule_type = 'everyone';
+            CREATE INDEX IF NOT EXISTS ab_rules_book ON ab_rules(book_id);
+            CREATE TABLE IF NOT EXISTS ab_peers (
+                book_id INTEGER NOT NULL,
+                peer_id TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                PRIMARY KEY (book_id, peer_id)
+            );
+            CREATE TABLE IF NOT EXISTS ab_tags (
+                book_id INTEGER NOT NULL,
+                name TEXT NOT NULL,
+                color INTEGER NOT NULL,
+                PRIMARY KEY (book_id, name)
+            );
             ",
         )
         .map_err(|err| err.to_string())?;
@@ -107,7 +157,7 @@ impl Db {
         })
     }
 
-    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, String> {
+    pub(crate) fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, String> {
         self.conn
             .lock()
             .map_err(|_| "database lock poisoned".to_owned())
