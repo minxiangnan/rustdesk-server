@@ -43,6 +43,7 @@
     <button type="button" data-panel="books">Address books</button>
     <button type="button" data-panel="strategies">Strategies</button>
     <button type="button" data-panel="audit">Audit</button>
+    <button type="button" data-panel="sign-in">Sign-in</button>
     <button type="button" id="logout">Sign out</button>
   </nav>
   <div id="panel"></div>
@@ -141,6 +142,7 @@ function openPanel(name) {
   if (name === 'device-groups') return renderDeviceGroups();
   if (name === 'strategies') return renderStrategies();
   if (name === 'audit') return renderAudit();
+  if (name === 'sign-in') return renderSignIn();
   return renderBooks();
 }
 
@@ -593,6 +595,97 @@ function renderAudit() {
         .catch(function (err) { setMessage(err.message); });
     });
     panel.appendChild(form);
+  });
+}
+
+function renderSignIn() {
+  panel.textContent = '';
+  return call('GET', '/api/console/sign-in').then(function (data) {
+    panel.appendChild(h('p', { class: 'hint', text: 'An authenticator is asked for after the password. Email is asked for only when that account has no authenticator. The mail password is stored on this server and is not shown again.' }));
+    const smtp = data.smtp || {};
+    const mail = h('form');
+    const host = h('input', { id: 'smtp-host', value: smtp.host || '' });
+    const port = h('input', { id: 'smtp-port', type: 'number', value: String(smtp.port || 587) });
+    const from = h('input', { id: 'smtp-from', value: smtp.from || '' });
+    const tls = h('select', { id: 'smtp-tls' });
+    ['starttls', 'tls', 'none'].forEach(function (mode) {
+      const option = h('option', { value: mode, text: mode });
+      if ((smtp.tls || 'starttls') === mode) option.setAttribute('selected', 'selected');
+      tls.appendChild(option);
+    });
+    const user = h('input', { id: 'smtp-user', value: smtp.username || '' });
+    const password = h('input', { id: 'smtp-password', type: 'password', placeholder: smtp.password_set ? 'Saved' : '' });
+    mail.appendChild(h('label', { for: 'smtp-host', text: 'Mail host' }));
+    mail.appendChild(host);
+    mail.appendChild(h('label', { for: 'smtp-port', text: 'Port' }));
+    mail.appendChild(port);
+    mail.appendChild(h('label', { for: 'smtp-from', text: 'From' }));
+    mail.appendChild(from);
+    mail.appendChild(h('label', { for: 'smtp-tls', text: 'Encryption' }));
+    mail.appendChild(tls);
+    mail.appendChild(h('label', { for: 'smtp-user', text: 'Mail username' }));
+    mail.appendChild(user);
+    mail.appendChild(h('label', { for: 'smtp-password', text: 'Mail password' }));
+    mail.appendChild(password);
+    mail.appendChild(h('button', { type: 'submit', text: 'Save mail' }));
+    mail.addEventListener('submit', function (event) {
+      event.preventDefault();
+      call('POST', '/api/console/sign-in', {
+        host: host.value, port: Number(port.value), from: from.value,
+        tls: tls.value, username: user.value, password: password.value
+      }).then(function () { return renderSignIn(); }).catch(function (err) { setMessage(err.message); });
+    });
+    panel.appendChild(mail);
+    (data.users || []).forEach(function (row) {
+      const card = h('form');
+      const email = h('input', { value: row.email || '' });
+      const require = h('input', { type: 'checkbox' });
+      if (row.email_login) require.checked = true;
+      card.appendChild(h('h2', { text: row.name }));
+      card.appendChild(h('p', { text: row.totp ? 'Authenticator is on.' : 'Authenticator is off.' }));
+      card.appendChild(h('label', { text: 'Email' }));
+      card.appendChild(email);
+      const label = h('label', { text: ' Require email code' });
+      label.insertBefore(require, label.firstChild);
+      card.appendChild(label);
+      card.appendChild(h('button', { type: 'submit', text: 'Save email' }));
+      const start = h('button', { type: 'button', text: 'Set up authenticator' });
+      const off = h('button', { type: 'button', text: 'Turn authenticator off' });
+      card.appendChild(start);
+      card.appendChild(off);
+      const setup = h('div');
+      card.appendChild(setup);
+      card.addEventListener('submit', function (event) {
+        event.preventDefault();
+        call('POST', '/api/console/users/' + encodeURIComponent(row.name) + '/email', {
+          email: email.value, require: require.checked
+        }).then(function () { setMessage(''); return renderSignIn(); })
+          .catch(function (err) { setMessage(err.message); });
+      });
+      start.addEventListener('click', function () {
+        call('POST', '/api/console/users/' + encodeURIComponent(row.name) + '/totp', {})
+          .then(function (created) {
+            setup.textContent = '';
+            setup.appendChild(h('p', { text: created.url }));
+            setup.appendChild(h('p', { text: created.secret }));
+            const code = h('input', { placeholder: '6-digit code' });
+            const confirm = h('button', { type: 'button', text: 'Confirm code' });
+            setup.appendChild(code);
+            setup.appendChild(confirm);
+            confirm.addEventListener('click', function () {
+              call('POST', '/api/console/users/' + encodeURIComponent(row.name) + '/totp', { code: code.value })
+                .then(function () { return renderSignIn(); })
+                .catch(function (err) { setMessage(err.message); });
+            });
+          }).catch(function (err) { setMessage(err.message); });
+      });
+      off.addEventListener('click', function () {
+        call('POST', '/api/console/users/' + encodeURIComponent(row.name) + '/totp/disable')
+          .then(function () { return renderSignIn(); })
+          .catch(function (err) { setMessage(err.message); });
+      });
+      panel.appendChild(card);
+    });
   });
 }
 

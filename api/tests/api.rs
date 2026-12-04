@@ -1387,6 +1387,204 @@ async fn audit_post_is_stored_once_and_a_note_can_be_added() {
     assert_eq!(kept.status(), 200);
 }
 
+#[tokio::test]
+async fn authenticator_is_required_after_the_password() {
+    let api = spawn(true).await;
+    let alice = register(&api, "alice", "password-1", "111", "uuid-alice").await;
+    let alice: Value = alice.json().await.unwrap();
+    let token = token_of(&alice);
+    let started = authed(
+        &api,
+        "POST",
+        "/api/console/users/alice/totp",
+        &token,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(started.status(), 200);
+    let started: Value = started.json().await.unwrap();
+    let secret = started["secret"].as_str().unwrap();
+    let code = hbbs_api::totp::at(secret, unix_now()).unwrap();
+    let confirmed = authed(
+        &api,
+        "POST",
+        "/api/console/users/alice/totp",
+        &token,
+        Some(json!({"code": code})),
+    )
+    .await;
+    assert_eq!(confirmed.status(), 200);
+
+    let challenged = login(&api, "alice", "password-1", "111", "uuid-alice").await;
+    assert_eq!(challenged.status(), 200);
+    let challenged: Value = challenged.json().await.unwrap();
+    assert_eq!(challenged["type"], "email_check");
+    assert_eq!(challenged["tfa_type"], "tfa_check");
+    assert!(challenged.get("access_token").is_none());
+    let challenge = challenged["secret"].as_str().unwrap().to_owned();
+
+    let wrong = client()
+        .post(format!("{}/api/login", api.base))
+        .json(&json!({
+            "username": "alice",
+            "secret": challenge,
+            "tfaCode": "000000",
+            "id": "111",
+            "uuid": "uuid-alice"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), 401);
+    let right_code = hbbs_api::totp::at(secret, unix_now()).unwrap();
+    let signed = client()
+        .post(format!("{}/api/login", api.base))
+        .json(&json!({
+            "username": "alice",
+            "secret": challenge,
+            "tfaCode": right_code,
+            "id": "111",
+            "uuid": "uuid-alice"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(signed.status(), 200);
+    let signed: Value = signed.json().await.unwrap();
+    assert_eq!(signed["type"], "access_token");
+    assert!(signed["access_token"].as_str().unwrap().len() > 10);
+    let again = client()
+        .post(format!("{}/api/login", api.base))
+        .json(&json!({
+            "username": "alice",
+            "secret": challenge,
+            "tfaCode": right_code
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(again.status(), 401);
+}
+
+#[tokio::test]
+async fn email_code_is_sent_and_accepted_once() {
+    let api = spawn(true).await;
+    let alice = register(&api, "alice", "password-1", "111", "uuid-alice").await;
+    let alice: Value = alice.json().await.unwrap();
+    let token = token_of(&alice);
+    let (port_tx, port_rx) = tokio::sync::oneshot::channel();
+    let (mail_tx, mut mail_rx) = tokio::sync::mpsc::channel(1);
+    tokio::spawn(accept_one_mail(port_tx, mail_tx));
+    let port = port_rx.await.unwrap();
+    let saved = authed(
+        &api,
+        "POST",
+        "/api/console/sign-in",
+        &token,
+        Some(json!({
+            "host": "127.0.0.1",
+            "port": port,
+            "from": "hbbs@example.com",
+            "tls": "none",
+            "username": "",
+            "password": ""
+        })),
+    )
+    .await;
+    assert_eq!(saved.status(), 200);
+    let email = authed(
+        &api,
+        "POST",
+        "/api/console/users/alice/email",
+        &token,
+        Some(json!({"email": "alice@example.com", "require": true})),
+    )
+    .await;
+    assert_eq!(email.status(), 200);
+    let challenged = login(&api, "alice", "password-1", "111", "uuid-alice").await;
+    let challenged: Value = challenged.json().await.unwrap();
+    assert_eq!(challenged["type"], "email_check");
+    assert_eq!(challenged["tfa_type"], "email_check");
+    let message = tokio::time::timeout(std::time::Duration::from_secs(5), mail_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let code = message
+        .split("code is ")
+        .nth(1)
+        .unwrap()
+        .split('.')
+        .next()
+        .unwrap()
+        .trim();
+    let signed = client()
+        .post(format!("{}/api/login", api.base))
+        .json(&json!({
+            "username": "alice",
+            "secret": challenged["secret"],
+            "verificationCode": code,
+            "id": "111",
+            "uuid": "uuid-alice"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(signed.status(), 200);
+    let signed: Value = signed.json().await.unwrap();
+    assert!(signed["access_token"].as_str().unwrap().len() > 10);
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
+async fn accept_one_mail(
+    port_tx: tokio::sync::oneshot::Sender<u16>,
+    mail_tx: tokio::sync::mpsc::Sender<String>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    port_tx.send(listener.local_addr().unwrap().port()).unwrap();
+    let (mut socket, _) = listener.accept().await.unwrap();
+    socket.write_all(b"220 test\r\n").await.unwrap();
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 1024];
+    let mut collecting = false;
+    let mut body = String::new();
+    loop {
+        let n = socket.read(&mut tmp).await.unwrap();
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        while let Some(pos) = buf.windows(2).position(|pair| pair == b"\r\n") {
+            let line = String::from_utf8_lossy(&buf[..pos]).to_string();
+            buf.drain(..pos + 2);
+            if collecting {
+                if line == "." {
+                    mail_tx.send(body.clone()).await.unwrap();
+                    let _ = socket.write_all(b"250 ok\r\n").await;
+                    collecting = false;
+                } else {
+                    body.push_str(line.trim_start_matches('.'));
+                    body.push('\n');
+                }
+            } else if line.eq_ignore_ascii_case("DATA") {
+                collecting = true;
+                socket.write_all(b"354 go\r\n").await.unwrap();
+            } else if line.to_ascii_uppercase().starts_with("QUIT") {
+                let _ = socket.write_all(b"221 bye\r\n").await;
+                return;
+            } else if !line.is_empty() {
+                socket.write_all(b"250 ok\r\n").await.unwrap();
+            }
+        }
+    }
+}
+
 impl TestApi {
     fn state_password_hash(&self, username: &str) -> String {
         let path = self.dir.path().join("hbbs-api.sqlite3");

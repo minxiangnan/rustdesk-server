@@ -15,6 +15,8 @@ mod db;
 mod http;
 mod org;
 mod password;
+mod second_factor;
+pub mod totp;
 mod strategy;
 mod trust;
 
@@ -146,6 +148,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/user-groups/:name/members", post(ab_http::group_member))
         .route("/api/audit", put(audit::note))
         .route("/api/audit/*path", get(audit::query).post(audit::post))
+        .route("/api/console/sign-in", get(second_factor::page).post(second_factor::save_smtp))
+        .route("/api/console/users/:name/totp", post(second_factor::enroll))
+        .route("/api/console/users/:name/totp/disable", post(second_factor::disable))
+        .route("/api/console/users/:name/email", post(second_factor::save_email))
         .route("/api/console/audit", get(audit::list))
         .route("/api/console/audit/retention", post(audit::retention))
         .route("/api/account-trust/token", post(http::trust_token))
