@@ -172,6 +172,43 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
+pub enum AdminBootstrap {
+    Created,
+    Exists,
+    Skipped,
+}
+
+/// Creates `username` as an admin when both values are non-empty and the user
+/// is missing. An existing user is left as it is, including the password.
+pub fn bootstrap_admin(
+    data_dir: &Path,
+    username: &str,
+    password: &str,
+) -> Result<AdminBootstrap, String> {
+    let username = username.trim();
+    if username.is_empty() || password.is_empty() {
+        return Ok(AdminBootstrap::Skipped);
+    }
+    if !http::valid_username(username) {
+        return Err("Invalid username".to_owned());
+    }
+    if !http::valid_password(password) {
+        return Err("Password must be at least 8 characters".to_owned());
+    }
+    let state = AppState::open(data_dir, false, false)?;
+    if state.inner.db.user_by_username(username)?.is_some() {
+        log::info!("admin user {username} already exists");
+        return Ok(AdminBootstrap::Exists);
+    }
+    let hash = state.inner.passwords.hash(password)?;
+    state
+        .inner
+        .db
+        .insert_user(username, &hash, true, http::now())?;
+    log::info!("created admin user {username}");
+    Ok(AdminBootstrap::Created)
+}
+
 pub async fn serve(config: ServeConfig) -> Result<(), String> {
     let state = AppState::open(&config.data_dir, config.allow_register, config.trust_proxy)?;
     let app = router(state);
@@ -221,3 +258,56 @@ pub use ab_cmd::{ab_command, group_command};
 pub use http::sign_for_test;
 pub use password::production_params;
 pub use trust::{issue as issue_trust_token, open as open_trust_token, Claims};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admin_bootstrap_creates_once_and_does_not_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            bootstrap_admin(dir.path(), "", "").unwrap(),
+            AdminBootstrap::Skipped
+        ));
+        assert!(matches!(
+            bootstrap_admin(dir.path(), "minxiangnan", "password-1").unwrap(),
+            AdminBootstrap::Created
+        ));
+        let state = AppState::open(dir.path(), false, false).unwrap();
+        let user = state
+            .inner
+            .db
+            .user_by_username("minxiangnan")
+            .unwrap()
+            .unwrap();
+        assert!(user.is_admin);
+        assert!(user.password_hash.starts_with("$argon2id$"));
+        assert!(!user.password_hash.contains("password-1"));
+        assert!(state
+            .inner
+            .passwords
+            .verify("password-1", &user.password_hash));
+        let hash = user.password_hash.clone();
+
+        assert!(matches!(
+            bootstrap_admin(dir.path(), "minxiangnan", "other-password-2").unwrap(),
+            AdminBootstrap::Exists
+        ));
+        let again = state
+            .inner
+            .db
+            .user_by_username("minxiangnan")
+            .unwrap()
+            .unwrap();
+        assert_eq!(again.password_hash, hash);
+        assert!(state
+            .inner
+            .passwords
+            .verify("password-1", &again.password_hash));
+        assert!(!state
+            .inner
+            .passwords
+            .verify("other-password-2", &again.password_hash));
+    }
+}

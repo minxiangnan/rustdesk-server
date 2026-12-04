@@ -33,4 +33,6 @@ services:
     environment:
       HBBS_API_DATA: /data
       HBBS_API_ALLOW_REGISTER: "0"
+      HBBS_API_ADMIN_USER: ${HBBS_API_ADMIN_USER:-}
+      HBBS_API_ADMIN_PASSWORD: ${HBBS_API_ADMIN_PASSWORD:-}
     restart: unless-stopped

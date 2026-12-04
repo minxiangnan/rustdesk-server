@@ -14,3 +14,4 @@ account_trust.key
 account_trust.pub
 test.*
 .idea
+.env
