@@ -5,6 +5,7 @@
 //! sysinfo). Nothing here is taken from RustDesk Server Pro.
 
 mod ab;
+mod audit;
 mod ab_cmd;
 mod ab_db;
 mod ab_http;
@@ -143,6 +144,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/ab/rules/:guid", put(ab_http::rule_update).delete(ab_http::rule_delete))
         .route("/api/user-groups", post(ab_http::group_add))
         .route("/api/user-groups/:name/members", post(ab_http::group_member))
+        .route("/api/audit", put(audit::note))
+        .route("/api/audit/*path", get(audit::query).post(audit::post))
+        .route("/api/console/audit", get(audit::list))
+        .route("/api/console/audit/retention", post(audit::retention))
         .route("/api/account-trust/token", post(http::trust_token))
         .route("/api/account-trust/verify", post(http::trust_verify))
         .route("/api/account-trust/setting", post(http::trust_setting))

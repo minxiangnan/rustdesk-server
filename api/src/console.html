@@ -42,6 +42,7 @@
     <button type="button" data-panel="device-groups">Device groups</button>
     <button type="button" data-panel="books">Address books</button>
     <button type="button" data-panel="strategies">Strategies</button>
+    <button type="button" data-panel="audit">Audit</button>
     <button type="button" id="logout">Sign out</button>
   </nav>
   <div id="panel"></div>
@@ -139,6 +140,7 @@ function openPanel(name) {
   if (name === 'devices') return renderDevices();
   if (name === 'device-groups') return renderDeviceGroups();
   if (name === 'strategies') return renderStrategies();
+  if (name === 'audit') return renderAudit();
   return renderBooks();
 }
 
@@ -558,6 +560,39 @@ function renderStrategies() {
         .catch(function (err) { setMessage(err.message); });
     });
     panel.appendChild(assign);
+  });
+}
+
+function renderAudit() {
+  panel.textContent = '';
+  return call('GET', '/api/console/audit').then(function (data) {
+    panel.appendChild(h('p', { class: 'hint', text: 'Connection, file, and alarm records posted by a signed-in device. A repeated nonce is stored once. 0 days keeps records until you delete the database.' }));
+    const table = h('table');
+    table.appendChild(h('tr', {}, [
+      h('th', { text: 'When' }), h('th', { text: 'Type' }), h('th', { text: 'Device' }),
+      h('th', { text: 'Action' }), h('th', { text: 'Note' })
+    ]));
+    (data.data || []).forEach(function (row) {
+      const when = new Date(row.created_at * 1000).toISOString().slice(0, 19).replace('T', ' ');
+      table.appendChild(h('tr', {}, [
+        h('td', { text: when }), h('td', { text: row.kind }),
+        h('td', { text: row.device_id }), h('td', { text: row.action || '' }),
+        h('td', { text: row.note || '' })
+      ]));
+    });
+    panel.appendChild(table);
+    const form = h('form');
+    const days = h('input', { id: 'audit-days', type: 'number', value: String(data.retention_days) });
+    form.appendChild(h('label', { for: 'audit-days', text: 'Keep for days (0 keeps them)' }));
+    form.appendChild(days);
+    form.appendChild(h('button', { type: 'submit', text: 'Save retention' }));
+    form.addEventListener('submit', function (event) {
+      event.preventDefault();
+      call('POST', '/api/console/audit/retention', { days: Number(days.value) })
+        .then(function () { return renderAudit(); })
+        .catch(function (err) { setMessage(err.message); });
+    });
+    panel.appendChild(form);
   });
 }
 
