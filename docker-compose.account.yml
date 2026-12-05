@@ -1,5 +1,14 @@
 # hbbs, hbbr, and the account API. 21114 is published on localhost only.
 # Put HTTPS in front of it. See docs/account.md.
+
+# Docker keeps container output with no size limit by default, which on a
+# server that runs for years fills the disk. Each service keeps 5 x 10 MB.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
 services:
   hbbs:
     image: rustdesk/rustdesk-server:latest
@@ -13,6 +22,7 @@ services:
     depends_on:
       - hbbr
     restart: unless-stopped
+    logging: *logging
   hbbr:
     image: rustdesk/rustdesk-server:latest
     command: hbbr
@@ -21,6 +31,7 @@ services:
     ports:
       - 21117:21117
     restart: unless-stopped
+    logging: *logging
   hbbs-api:
     build:
       context: .
@@ -41,3 +52,4 @@ services:
       # Required: with no account, the first caller of /api/register is the admin.
       HBBS_API_ADMIN_PASSWORD: ${HBBS_API_ADMIN_PASSWORD:?set HBBS_API_ADMIN_PASSWORD in .env, 8 characters or more}
     restart: unless-stopped
+    logging: *logging
