@@ -51,5 +51,9 @@ services:
       HBBS_API_ADMIN_USER: ${HBBS_API_ADMIN_USER:?set HBBS_API_ADMIN_USER in .env}
       # Required: with no account, the first caller of /api/register is the admin.
       HBBS_API_ADMIN_PASSWORD: ${HBBS_API_ADMIN_PASSWORD:?set HBBS_API_ADMIN_PASSWORD in .env, 8 characters or more}
+      # Signed-in clients are set to these, with the key hbbs keeps in ./data,
+      # so a device needs only this server's address, a name and a password.
+      HBBS_API_ID_SERVER: ${RELAY_HOST:?set RELAY_HOST to your DDNS name}
+      HBBS_API_RELAY_SERVER: ${RELAY_HOST:?set RELAY_HOST to your DDNS name}:21117
     restart: unless-stopped
     logging: *logging

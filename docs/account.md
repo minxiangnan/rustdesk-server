@@ -37,7 +37,13 @@ your-name.example.net {
 }
 ```
 
-4. 客户端填写 ID 服务器 `your-name.example.net`、Key（hbbs 数据目录里的 `id_ed25519.pub`）、API 服务器 `https://your-name.example.net`，然后用上面的用户名和密码登录。
+4. 每台设备（Windows、macOS、Android）在登录框里填三样：服务器 `your-name.example.net`、用户名、密码。
+
+   - 服务器地址前面的 `https://` 可以不写，会自动补上。
+   - HTTPS 在 443 端口时不用写端口。
+   - 宽带封了 443、改用别的端口时写上端口，比如 `your-name.example.net:8443`。不要把 HTTPS 放在 21114 上，客户端会把 `https://…:21114` 改成 443。
+
+   登录成功后，客户端向账号服务要 ID 服务器、中继服务器和 Key（hbbs 数据目录里的 `id_ed25519.pub`）并自动填好，不用手填。之后它会实际连一次 ID 服务器（21116）和中继服务器（21117），连不上就提示是哪个地址。
 
 ## What this version does
 
@@ -109,13 +115,18 @@ your-name.example.net {
 }
 ```
 
-On each client:
+On each client, type the server address, the username, and the password in the sign-in dialog. After the sign-in, the client asks `GET /api/client-config` for:
 
-- ID server: `your-name.example.net`
-- Key: the contents of `id_ed25519.pub` from the hbbs data directory
-- API server: `https://your-name.example.net`
+- the ID server and relay server, from `HBBS_API_ID_SERVER` and `HBBS_API_RELAY_SERVER`. Compose sets both from `RELAY_HOST`.
+- the key, read from `id_ed25519.pub` in the data directory hbbs shares with the API.
 
-The client would otherwise derive `http://your-name.example.net:21114`. Do not use that. The trust public key is pinned from the login response, and a plain HTTP connection can be rewritten by anything on the path.
+It then saves them with the API address, and opens a TCP connection to the ID server and the relay to check that this device reaches them.
+
+The settings are taken only over https, or plain http to a loopback or private address, because they decide which server and key the device trusts.
+
+A build that hides the server settings keeps its own servers. A server without `/api/client-config` leaves the settings made by hand.
+
+Without an address in the dialog, the client would derive `http://your-name.example.net:21114`. Do not use that. The trust public key is pinned from the login response, and a plain HTTP connection can be rewritten by anything on the path.
 
 Start hbbs with the relay name, not a cached public IP:
 

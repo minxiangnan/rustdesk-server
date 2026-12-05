@@ -143,6 +143,52 @@ async fn first_user_is_admin_and_second_register_is_closed() {
 }
 
 #[tokio::test]
+async fn a_signed_in_device_is_given_the_servers_and_the_hbbs_key() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("id_ed25519.pub"), "hbbs-public-key=\n").unwrap();
+    let state = hbbs_api::AppState::open(dir.path(), false, false)
+        .unwrap()
+        .with_rendezvous("rd.example.net", "rd.example.net:21117");
+    let app = hbbs_api::router(state.clone()).into_make_service_with_connect_info::<SocketAddr>();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let api = TestApi {
+        base: format!("http://{addr}"),
+        dir,
+        state,
+        task,
+    };
+
+    let anonymous = client()
+        .get(format!("{}/api/client-config", api.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anonymous.status(), 401);
+
+    register(&api, "alice", "password-1", "111", "uuid-alice").await;
+    let signed_in: Value = login(&api, "alice", "password-1", "111", "uuid-alice")
+        .await
+        .json()
+        .await
+        .unwrap();
+    let response = authed(&api, "GET", "/api/client-config", &token_of(&signed_in), None).await;
+    assert_eq!(response.status(), 200);
+    let config: Value = response.json().await.unwrap();
+    assert_eq!(
+        config,
+        json!({
+            "host": "rd.example.net",
+            "relay": "rd.example.net:21117",
+            "key": "hbbs-public-key="
+        })
+    );
+}
+
+#[tokio::test]
 async fn wrong_password_matches_unknown_user_and_then_rate_limits() {
     let api = spawn(false).await;
     register(&api, "alice", "password-1", "111", "uuid-alice").await;

@@ -6,6 +6,7 @@
 
 mod ab;
 mod audit;
+mod client_config;
 mod ab_cmd;
 mod ab_db;
 mod ab_http;
@@ -44,6 +45,10 @@ pub(crate) struct Inner {
     pub(crate) passwords: PasswordChecker,
     pub(crate) allow_register: bool,
     pub(crate) trust_proxy: bool,
+    pub(crate) data_dir: PathBuf,
+    /// Handed to signed-in devices by `/api/client-config`.
+    pub(crate) id_server: String,
+    pub(crate) relay_server: String,
 }
 
 impl AppState {
@@ -57,6 +62,8 @@ pub struct ServeConfig {
     pub listen: String,
     pub allow_register: bool,
     pub trust_proxy: bool,
+    pub id_server: String,
+    pub relay_server: String,
 }
 
 impl AppState {
@@ -72,8 +79,21 @@ impl AppState {
                 passwords,
                 allow_register,
                 trust_proxy,
+                data_dir: data_dir.to_path_buf(),
+                id_server: String::new(),
+                relay_server: String::new(),
             }),
         })
+    }
+
+    /// The ID and relay servers signed-in devices are told to use. Called once,
+    /// before the state is shared.
+    pub fn with_rendezvous(mut self, id_server: &str, relay_server: &str) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.id_server = id_server.trim().to_owned();
+            inner.relay_server = relay_server.trim().to_owned();
+        }
+        self
     }
 }
 
@@ -83,6 +103,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/login-options", get(http::login_options))
         .route("/api/register", post(http::register))
         .route("/api/login", post(http::login))
+        .route("/api/client-config", get(client_config::get))
         .route("/api/oidc/auth", post(oidc::auth))
         .route("/api/oidc/auth-query", get(oidc::query))
         .route("/api/oidc/callback", get(oidc::callback))
@@ -211,7 +232,8 @@ pub fn bootstrap_admin(
 }
 
 pub async fn serve(config: ServeConfig) -> Result<(), String> {
-    let state = AppState::open(&config.data_dir, config.allow_register, config.trust_proxy)?;
+    let state = AppState::open(&config.data_dir, config.allow_register, config.trust_proxy)?
+        .with_rendezvous(&config.id_server, &config.relay_server);
     if state.inner.db.user_count()? == 0 {
         log::warn!(
             "there is no account yet: the first caller of /api/register becomes the admin. \
