@@ -325,13 +325,8 @@ pub async fn login(
             return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error");
         }
     };
-    let password_ok = match &user {
-        Some(user) => state.inner().passwords.verify(&body.password, &user.password_hash),
-        None => {
-            state.inner().passwords.verify_dummy(&body.password);
-            false
-        }
-    };
+    let stored = user.as_ref().map(|user| user.password_hash.clone());
+    let password_ok = check_password(&state, body.password.clone(), stored).await;
     if !password_ok {
         if let Err(err) = state.inner().db.record_login_failure(&limit_key, now()) {
             log::error!("record login failure: {err}");
@@ -355,6 +350,27 @@ pub async fn login(
     }
 }
 
+
+/// Argon2 runs off the async workers, two at a time, so a burst of sign-ins does not
+/// hold up heartbeats or the trust checks made while a connection is being opened.
+async fn check_password(state: &AppState, password: String, stored: Option<String>) -> bool {
+    let Some(_slot) = state.inner().passwords.slot().await else {
+        return false;
+    };
+    let state = state.clone();
+    tokio::task::spawn_blocking(move || {
+        let passwords = &state.inner().passwords;
+        match stored {
+            Some(stored) => passwords.verify(&password, &stored),
+            None => {
+                passwords.verify_dummy(&password);
+                false
+            }
+        }
+    })
+    .await
+    .unwrap_or(false)
+}
 fn check_limit(state: &AppState, key: &str) -> Result<(), Response> {
     match state.inner().db.login_limited(key, now()) {
         Ok(true) => Err(json_error(StatusCode::TOO_MANY_REQUESTS, "Too many attempts")),
