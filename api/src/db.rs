@@ -6,6 +6,12 @@ use crate::trust::valid_id;
 
 const LOGIN_WINDOW_SECS: i64 = 15 * 60;
 const LOGIN_MAX_FAILURES: i64 = 8;
+/// Sign-ins started with a login service and not finished. Each is a row an
+/// anonymous caller can add, so they are capped.
+const OIDC_MAX_PENDING: i64 = 100;
+/// The `result` of a sign-in the user allowed on the confirmation page. The
+/// session is made when the device collects it, so no token is stored here.
+pub(crate) const OIDC_ALLOWED: &str = "allowed";
 
 /// A session lasts this long after it was last used. A signed-in device that
 /// keeps running keeps its session: same-account trust is checked with the
@@ -946,6 +952,12 @@ impl Db {
         let tx = conn.transaction().map_err(|err| err.to_string())?;
         tx.execute("DELETE FROM oidc_logins WHERE expires_at < ?", [now])
             .map_err(|err| err.to_string())?;
+        let pending: i64 = tx
+            .query_row("SELECT COUNT(*) FROM oidc_logins", [], |row| row.get(0))
+            .map_err(|err| err.to_string())?;
+        if pending >= OIDC_MAX_PENDING {
+            return Err("bad: Too many sign-ins in progress".to_owned());
+        }
         tx.execute(
             "INSERT INTO oidc_logins
              (code_hash, provider, device_id, device_uuid, device_info, verifier, expires_at)
@@ -960,7 +972,7 @@ impl Db {
         let conn = self.lock()?;
         conn.query_row(
             "SELECT l.device_id, l.device_uuid, l.device_info, l.verifier, l.expires_at, l.result,
-                    p.issuer, p.client_id, p.client_secret, p.redirect_url
+                    p.issuer, p.client_id, p.client_secret, p.redirect_url, l.user_id
              FROM oidc_logins l JOIN oidc_providers p ON p.name = l.provider
              WHERE l.code_hash = ?",
             [code_hash],
@@ -976,11 +988,87 @@ impl Db {
                     client_id: row.get(7)?,
                     client_secret: row.get(8)?,
                     redirect_url: row.get(9)?,
+                    user_id: row.get(10)?,
                 })
             },
         )
         .optional()
         .map_err(|err| err.to_string())
+    }
+
+    /// The account the login service vouched for, waiting for the user to allow
+    /// the device on the confirmation page that `confirm_hash` belongs to.
+    pub(crate) fn set_oidc_user(
+        &self,
+        code_hash: &str,
+        user_id: i64,
+        confirm_hash: &str,
+    ) -> Result<bool, String> {
+        let conn = self.lock()?;
+        let changed = conn
+            .execute(
+                "UPDATE oidc_logins SET user_id = ?, confirm_hash = ?
+                 WHERE code_hash = ? AND result = '' AND user_id = 0",
+                params![user_id, confirm_hash, code_hash],
+            )
+            .map_err(|err| err.to_string())?;
+        Ok(changed > 0)
+    }
+
+    /// The answer on the confirmation page. Only the page the login service
+    /// redirected to knows `confirm_hash`'s secret.
+    pub(crate) fn confirm_oidc(
+        &self,
+        code_hash: &str,
+        confirm_hash: &str,
+        result: &str,
+        now: i64,
+    ) -> Result<bool, String> {
+        let conn = self.lock()?;
+        let changed = conn
+            .execute(
+                "UPDATE oidc_logins SET result = ?
+                 WHERE code_hash = ? AND confirm_hash = ? AND confirm_hash != ''
+                   AND user_id != 0 AND result = '' AND expires_at >= ?",
+                params![result, code_hash, confirm_hash, now],
+            )
+            .map_err(|err| err.to_string())?;
+        Ok(changed > 0)
+    }
+
+    /// Removes a finished sign-in for the device that started it and returns its
+    /// result, so it can be collected once.
+    pub(crate) fn take_oidc_login(
+        &self,
+        code_hash: &str,
+        device_id: &str,
+        device_uuid: &str,
+        now: i64,
+    ) -> Result<Option<(String, Option<User>)>, String> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(|err| err.to_string())?;
+        let found: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT result, user_id FROM oidc_logins
+                 WHERE code_hash = ? AND device_id = ? AND device_uuid = ?
+                   AND result != '' AND expires_at >= ?",
+                params![code_hash, device_id, device_uuid, now],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|err| err.to_string())?;
+        let Some((result, user_id)) = found else {
+            return Ok(None);
+        };
+        tx.execute("DELETE FROM oidc_logins WHERE code_hash = ?", [code_hash])
+            .map_err(|err| err.to_string())?;
+        let user = if result == OIDC_ALLOWED && user_id != 0 {
+            Some(read_user_id(&tx, user_id)?)
+        } else {
+            None
+        };
+        tx.commit().map_err(|err| err.to_string())?;
+        Ok(Some((result, user)))
     }
 
     pub(crate) fn set_oidc_result(&self, code_hash: &str, result: &str) -> Result<bool, String> {
@@ -1148,6 +1236,7 @@ pub(crate) struct OidcProvider {
 }
 
 pub(crate) struct OidcPending {
+    pub user_id: i64,
     pub device_id: String,
     pub device_uuid: String,
     pub device_info: String,
@@ -1194,6 +1283,11 @@ fn put_setting(conn: &Connection, key: &str, value: &str) -> Result<(), String> 
 }
 
 fn ensure_columns(conn: &Connection) -> Result<(), String> {
+    add_column(conn, "oidc_logins", "user_id", "INTEGER NOT NULL DEFAULT 0")?;
+    add_column(conn, "oidc_logins", "confirm_hash", "TEXT NOT NULL DEFAULT ''")?;
+    // Older versions kept the issued session token in `result` until it was read.
+    conn.execute("DELETE FROM oidc_logins WHERE result LIKE '%access_token%'", [])
+        .map_err(|err| err.to_string())?;
     add_column(conn, "devices", "note", "TEXT NOT NULL DEFAULT ''")?;
     add_column(conn, "devices", "enabled", "INTEGER NOT NULL DEFAULT 1")?;
     add_column(conn, "devices", "device_group_id", "INTEGER")?;

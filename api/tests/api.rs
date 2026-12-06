@@ -2047,7 +2047,7 @@ async fn oidc_sign_in_creates_its_own_account() {
             "op": "Local",
             "id": "444",
             "uuid": "uuid-oidc",
-            "deviceInfo": {"os": "linux", "name": "web"}
+            "deviceInfo": {"os": "linux", "name": "<i>web</i>"}
         }))
         .send()
         .await
@@ -2064,36 +2064,85 @@ async fn oidc_sign_in_creates_its_own_account() {
         .await
         .unwrap();
     let waiting: Value = waiting.json().await.unwrap();
-    assert!(waiting["body"].as_str().unwrap().contains("No authed oidc is found"));
+    assert!(waiting["error"].as_str().unwrap().contains("No authed oidc is found"));
+    // The login service sends the browser back to a page that names the device
+    // and waits to be allowed. Until then the device gets nothing.
     let page = client()
         .get(started["url"].as_str().unwrap())
         .send()
         .await
+        .unwrap()
+        .text()
+        .await
         .unwrap();
-    assert!(page.text().await.unwrap().contains("Signed in"));
-    let done = client()
+    assert!(page.contains("&lt;i&gt;web&lt;/i&gt; (linux) ID 444"));
+    assert!(!page.contains("<i>web</i>"));
+    let still_waiting: Value = client()
         .get(format!(
             "{}/api/oidc/auth-query?code={code}&id=444&uuid=uuid-oidc",
             api.base
         ))
         .send()
         .await
+        .unwrap()
+        .json()
+        .await
         .unwrap();
-    let done: Value = done.json().await.unwrap();
-    let inner: Value = serde_json::from_str(done["body"].as_str().unwrap()).unwrap();
-    assert_eq!(inner["type"], "access_token");
-    let name = inner["user"]["name"].as_str().unwrap();
-    assert_ne!(name, "alice");
-    let other = client()
+    assert!(still_waiting["error"].as_str().unwrap().contains("No authed oidc is found"));
+    let forged = client()
+        .post(format!("{}/api/oidc/confirm", api.base))
+        .form(&[("state", code), ("nonce", "guessed"), ("allow", "1")])
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(forged.contains("no longer valid"));
+    let allowed = allow_oidc(&api, &page).await;
+    assert!(allowed.contains("Signed in"));
+
+    for (id, uuid) in [("555", "uuid-other"), ("", "")] {
+        let other: Value = client()
+            .get(format!(
+                "{}/api/oidc/auth-query?code={code}&id={id}&uuid={uuid}",
+                api.base
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(other["error"].as_str().unwrap().contains("Device does not match"));
+    }
+    let done: Value = client()
         .get(format!(
-            "{}/api/oidc/auth-query?code={code}&id=555&uuid=uuid-other",
+            "{}/api/oidc/auth-query?code={code}&id=444&uuid=uuid-oidc",
             api.base
         ))
         .send()
         .await
+        .unwrap()
+        .json()
+        .await
         .unwrap();
-    let other: Value = other.json().await.unwrap();
-    assert!(other["body"].as_str().unwrap().contains("Device does not match"));
+    assert_eq!(done["type"], "access_token");
+    let name = done["user"]["name"].as_str().unwrap().to_owned();
+    assert_ne!(name, "alice");
+    // Collected once. The token is not kept for anyone polling later.
+    let collected: Value = client()
+        .get(format!(
+            "{}/api/oidc/auth-query?code={code}&id=444&uuid=uuid-oidc",
+            api.base
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(collected["access_token"].is_null());
 
     let again = client()
         .post(format!("{}/api/oidc/auth", api.base))
@@ -2106,9 +2155,12 @@ async fn oidc_sign_in_creates_its_own_account() {
         .get(again["url"].as_str().unwrap())
         .send()
         .await
+        .unwrap()
+        .text()
+        .await
         .unwrap();
-    assert!(page.status().is_success());
-    let second = client()
+    assert!(allow_oidc(&api, &page).await.contains("Signed in"));
+    let second: Value = client()
         .get(format!(
             "{}/api/oidc/auth-query?code={}&id=444&uuid=uuid-oidc",
             api.base,
@@ -2116,10 +2168,60 @@ async fn oidc_sign_in_creates_its_own_account() {
         ))
         .send()
         .await
+        .unwrap()
+        .json()
+        .await
         .unwrap();
-    let second: Value = second.json().await.unwrap();
-    let second: Value = serde_json::from_str(second["body"].as_str().unwrap()).unwrap();
     assert_eq!(second["user"]["name"], name);
+}
+
+/// Presses Allow on an OIDC confirmation page.
+async fn allow_oidc(api: &TestApi, page: &str) -> String {
+    let hidden = |name: &str| {
+        let marker = format!("name=\"{name}\" value=\"");
+        let start = page.find(&marker).unwrap() + marker.len();
+        page[start..start + page[start..].find('"').unwrap()].to_owned()
+    };
+    client()
+        .post(format!("{}/api/oidc/confirm", api.base))
+        .form(&[
+            ("state", hidden("state")),
+            ("nonce", hidden("nonce")),
+            ("allow", "1".to_owned()),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_anonymous_sign_in_start_is_bounded() {
+    let api = spawn(false).await;
+    let start = |body: String| {
+        let url = format!("{}/api/oidc/auth", api.base);
+        async move {
+            client()
+                .post(url)
+                .header("Content-Type", "application/json")
+                .body(body)
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+    let big = json!({"op": "Local", "id": "444", "uuid": "u", "deviceInfo": {"name": "x".repeat(5000)}});
+    let refused: Value = start(big.to_string()).await.json().await.unwrap();
+    assert_eq!(refused["error"], "Invalid request");
+    // As many starts as password sign-in attempts, the oversized one not counted.
+    for _ in 0..8 {
+        let unknown: Value = start(json!({"op": "Local"}).to_string()).await.json().await.unwrap();
+        assert_eq!(unknown["error"], "Unknown login option");
+    }
+    let limited = start(json!({"op": "Local"}).to_string()).await;
+    assert_eq!(limited.status(), 429);
 }
 
 async fn oidc_idp(port_tx: tokio::sync::oneshot::Sender<u16>) {

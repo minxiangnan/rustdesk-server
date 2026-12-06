@@ -1,6 +1,9 @@
-use std::time::Duration;
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{ConnectInfo, Form, Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -10,14 +13,44 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::db::{OidcAccount, OidcProvider};
-use crate::http::{json_error, login_json, now, require_session, valid_username, Credentials};
+use crate::db::{OidcAccount, OidcProvider, User, OIDC_ALLOWED};
+use crate::http::{
+    check_limit, client_ip, json_error, login_json, now, require_session, valid_username,
+    Credentials,
+};
 use crate::AppState;
 
 const LOGIN_TTL_SECS: i64 = 5 * 60;
 const WAITING: &str = "{\"error\":\"No authed oidc is found\"}";
+const REJECTED: &str = "{\"error\":\"Sign-in was rejected\"}";
+/// `/api/oidc/auth` is anonymous. Its body is a login option, a device id and a
+/// short device description.
+const MAX_AUTH_BODY: usize = 4096;
+const MAX_DEVICE_INFO: usize = 1024;
+/// Each start of a sign-in used to fetch the provider's discovery document.
+const DISCOVERY_TTL: Duration = Duration::from_secs(10 * 60);
 
-pub async fn auth(State(state): State<AppState>, body: String) -> Response {
+pub async fn auth(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    if body.len() > MAX_AUTH_BODY {
+        return error_body("Invalid request");
+    }
+    // Anyone can start a sign-in, and each one is a row and a request to the
+    // login service, so a caller gets as many as a password sign-in allows.
+    let limit_key = format!(
+        "oidc\n{}",
+        client_ip(addr, &headers, state.inner().trust_proxy)
+    );
+    if let Err(response) = check_limit(&state, &limit_key) {
+        return response;
+    }
+    if let Err(err) = state.inner().db.record_login_failure(&limit_key, now()) {
+        return database(err);
+    }
     let request: AuthRequest = match serde_json::from_str(&body) {
         Ok(request) => request,
         Err(_) => return error_body("Invalid request"),
@@ -61,6 +94,9 @@ pub async fn auth(State(state): State<AppState>, body: String) -> Response {
         .as_ref()
         .map(|value| value.to_string())
         .unwrap_or_else(|| "{}".to_owned());
+    if info.len() > MAX_DEVICE_INFO {
+        return error_body("Invalid request");
+    }
     if let Err(err) = state.inner().db.insert_oidc_login(
         &sha256_hex(&code),
         &provider.name,
@@ -71,32 +107,75 @@ pub async fn auth(State(state): State<AppState>, body: String) -> Response {
         now() + LOGIN_TTL_SECS,
         now(),
     ) {
+        if let Some(message) = err.strip_prefix("bad: ") {
+            return error_body(message);
+        }
         return database(err);
     }
     Json(json!({"code": code, "url": url})).into_response()
 }
 
+/// The device polls with the code from `auth`. The answer is the body the
+/// client parses, as for `/api/login`: the client's HTTP helper already wraps
+/// it in `body` itself.
 pub async fn query(
     State(state): State<AppState>,
     Query(query): Query<PollQuery>,
 ) -> Response {
-    let found = match state.inner().db.oidc_login(&sha256_hex(&query.code)) {
+    let code_hash = sha256_hex(&query.code);
+    let found = match state.inner().db.oidc_login(&code_hash) {
         Ok(found) => found,
         Err(err) => return database(err),
     };
     let Some(found) = found else {
-        return wrapped(WAITING);
+        return raw(WAITING);
     };
     if found.expires_at < now() {
-        return wrapped(WAITING);
+        return raw(WAITING);
     }
-    if !query.id.is_empty() && (query.id != found.device_id || query.uuid != found.device_uuid) {
-        return wrapped("{\"error\":\"Device does not match\"}");
+    if query.id != found.device_id || query.uuid != found.device_uuid {
+        return raw("{\"error\":\"Device does not match\"}");
     }
     if found.result.is_empty() {
-        return wrapped(WAITING);
+        return raw(WAITING);
     }
-    wrapped(&found.result)
+    let taken = match state
+        .inner()
+        .db
+        .take_oidc_login(&code_hash, &query.id, &query.uuid, now())
+    {
+        Ok(taken) => taken,
+        Err(err) => return database(err),
+    };
+    // Collected already, by an earlier poll.
+    let Some((result, user)) = taken else {
+        return raw(WAITING);
+    };
+    if result != OIDC_ALLOWED {
+        return raw(&result);
+    }
+    let Some(user) = user.filter(|user| user.status != 0) else {
+        return raw("{\"error\":\"This account is disabled\"}");
+    };
+    let credentials = Credentials {
+        username: user.username.clone(),
+        password: String::new(),
+        id: (!found.device_id.is_empty()).then(|| found.device_id.clone()),
+        uuid: (!found.device_uuid.is_empty()).then(|| found.device_uuid.clone()),
+        device_info: serde_json::from_str(&found.device_info).ok(),
+        secret: String::new(),
+        tfa_code: String::new(),
+        verification_code: String::new(),
+    };
+    match login_json(&state, user.id, &credentials) {
+        Ok(mut value) => {
+            if let Some(user_json) = value.get_mut("user") {
+                user_json["third_auth_type"] = json!("oidc");
+            }
+            Json(value).into_response()
+        }
+        Err(response) => response,
+    }
 }
 
 pub async fn callback(
@@ -117,32 +196,68 @@ pub async fn callback(
     let Some(found) = found else {
         return page("This sign-in link is not valid.");
     };
-    if found.expires_at < now() || !found.result.is_empty() {
+    if found.expires_at < now() || !found.result.is_empty() || found.user_id != 0 {
         return page("This sign-in link is no longer valid.");
     }
     if !query.error.is_empty() || query.code.is_empty() {
-        let _ = state
-            .inner()
-            .db
-            .set_oidc_result(&code_hash, "{\"error\":\"Sign-in was rejected\"}");
+        let _ = state.inner().db.set_oidc_result(&code_hash, REJECTED);
         return page("The login service rejected the sign-in.");
     }
-    let outcome = finish_callback(&state, &found, &query.code).await;
-    let stored = match outcome {
-        Ok(body) => body,
+    let user = match finish_callback(&state, &found, &query.code).await {
+        Ok(OidcAccount::User(user)) => user,
+        Ok(OidcAccount::Disabled) => {
+            let _ = state
+                .inner()
+                .db
+                .set_oidc_result(&code_hash, "{\"error\":\"This account is disabled\"}");
+            return page("This account is disabled.");
+        }
         Err(message) => {
             log::error!("oidc callback failed: {message}");
-            "{\"error\":\"Sign-in could not be finished\"}".to_owned()
+            let _ = state
+                .inner()
+                .db
+                .set_oidc_result(&code_hash, "{\"error\":\"Sign-in could not be finished\"}");
+            return page("Sign-in could not be finished.");
         }
     };
-    if let Err(err) = state.inner().db.set_oidc_result(&code_hash, &stored) {
-        log::error!("oidc result failed: {err}");
-        return page("Sign-in could not be finished.");
+    // The sign-in link can come from someone else, who started it for their own
+    // device. Nothing is handed to that device until the person who just signed
+    // in has seen which device it is and allowed it.
+    let nonce = random_token();
+    match state
+        .inner()
+        .db
+        .set_oidc_user(&code_hash, user.id, &sha256_hex(&nonce))
+    {
+        Ok(true) => confirm_page(&query.state, &nonce, &user, &found),
+        Ok(false) => page("This sign-in link is no longer valid."),
+        Err(err) => {
+            log::error!("oidc callback failed: {err}");
+            page("Sign-in could not be finished.")
+        }
     }
-    if stored.contains("\"error\"") {
-        page("Sign-in could not be finished.")
-    } else {
-        page("Signed in. You can close this window.")
+}
+
+pub async fn confirm(State(state): State<AppState>, Form(form): Form<ConfirmForm>) -> Response {
+    if form.state.is_empty() || form.nonce.is_empty() {
+        return page("This sign-in link is not valid.");
+    }
+    let allow = form.allow == "1";
+    let result = if allow { OIDC_ALLOWED } else { REJECTED };
+    match state.inner().db.confirm_oidc(
+        &sha256_hex(&form.state),
+        &sha256_hex(&form.nonce),
+        result,
+        now(),
+    ) {
+        Ok(true) if allow => page("Signed in. You can close this window."),
+        Ok(true) => page("The sign-in was refused. You can close this window."),
+        Ok(false) => page("This sign-in link is no longer valid."),
+        Err(err) => {
+            log::error!("oidc confirm failed: {err}");
+            page("Sign-in could not be finished.")
+        }
     }
 }
 
@@ -246,13 +361,36 @@ pub async fn delete(
     }
 }
 
+#[derive(Clone)]
 struct Discovery {
     authorization: String,
     token: String,
     userinfo: String,
 }
 
+fn discovery_cache() -> &'static Mutex<HashMap<String, (Instant, Discovery)>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, Discovery)>>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
 async fn discovery(issuer: &str) -> Result<Discovery, String> {
+    if let Ok(cache) = discovery_cache().lock() {
+        if let Some((at, document)) = cache.get(issuer) {
+            if at.elapsed() < DISCOVERY_TTL {
+                return Ok(document.clone());
+            }
+        }
+    }
+    let document = fetch_discovery(issuer).await?;
+    if let Ok(mut cache) = discovery_cache().lock() {
+        // One entry per configured provider.
+        cache.retain(|_, (at, _)| at.elapsed() < DISCOVERY_TTL);
+        cache.insert(issuer.to_owned(), (Instant::now(), document.clone()));
+    }
+    Ok(document)
+}
+
+async fn fetch_discovery(issuer: &str) -> Result<Discovery, String> {
     let url = format!(
         "{}/.well-known/openid-configuration",
         issuer.trim_end_matches('/')
@@ -286,7 +424,7 @@ async fn finish_callback(
     state: &AppState,
     pending: &crate::db::OidcPending,
     idp_code: &str,
-) -> Result<String, String> {
+) -> Result<OidcAccount, String> {
     let document = discovery(&pending.issuer).await?;
     let form = format!(
         "grant_type=authorization_code&code={}&redirect_uri={}&client_id={}&client_secret={}&code_verifier={}",
@@ -341,41 +479,13 @@ async fn finish_callback(
     for number in 2..20 {
         candidates.push(format!("{fallback}{number}"));
     }
-    let account = state.inner().db.oidc_account(
+    state.inner().db.oidc_account(
         &pending.issuer,
         &subject,
         &candidates,
         &password,
         now(),
-    )?;
-    let user = match account {
-        OidcAccount::Disabled => return Ok("{\"error\":\"This account is disabled\"}".to_owned()),
-        OidcAccount::User(user) => user,
-    };
-    let device_info = serde_json::from_str(&pending.device_info).ok();
-    let credentials = Credentials {
-        username: user.username.clone(),
-        password: String::new(),
-        id: if pending.device_id.is_empty() {
-            None
-        } else {
-            Some(pending.device_id.clone())
-        },
-        uuid: if pending.device_uuid.is_empty() {
-            None
-        } else {
-            Some(pending.device_uuid.clone())
-        },
-        device_info,
-        secret: String::new(),
-        tfa_code: String::new(),
-        verification_code: String::new(),
-    };
-    let mut value = login_json(state, user.id, &credentials).map_err(|_| "session failed".to_owned())?;
-    if let Some(user_json) = value.get_mut("user") {
-        user_json["third_auth_type"] = json!("oidc");
-    }
-    serde_json::to_string(&value).map_err(|err| err.to_string())
+    )
 }
 
 fn text(value: &Value, key: &str) -> Result<String, String> {
@@ -463,8 +573,8 @@ fn encode(value: &str) -> String {
     out
 }
 
-fn wrapped(body: &str) -> Response {
-    Json(json!({"body": body})).into_response()
+fn raw(body: &str) -> Response {
+    ([(header::CONTENT_TYPE, "application/json")], body.to_owned()).into_response()
 }
 
 fn error_body(message: &str) -> Response {
@@ -472,11 +582,87 @@ fn error_body(message: &str) -> Response {
 }
 
 fn page(message: &str) -> Response {
+    html(format!(
+        "<!DOCTYPE html><html><body><p>{}</p></body></html>",
+        escape_html(message)
+    ))
+}
+
+/// Not framed by other sites, not cached, and nothing loaded from elsewhere:
+/// the sign-in state and the confirmation secret are in these pages.
+fn html(body: String) -> Response {
     (
-        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-        format!("<!DOCTYPE html><html><body><p>{message}</p></body></html>"),
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::X_FRAME_OPTIONS, "DENY"),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::REFERRER_POLICY, "no-referrer"),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
+            ),
+        ],
+        body,
     )
         .into_response()
+}
+
+fn confirm_page(
+    state_code: &str,
+    nonce: &str,
+    user: &User,
+    pending: &crate::db::OidcPending,
+) -> Response {
+    let info: Value = serde_json::from_str(&pending.device_info).unwrap_or(Value::Null);
+    let field = |key: &str| {
+        info.get(key)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned()
+    };
+    let device = format!(
+        "{} ({}) ID {}",
+        field("name"),
+        field("os"),
+        pending.device_id
+    );
+    html(format!(
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\">\
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+<title>RustDesk</title></head>\
+<body style=\"font-family:sans-serif;max-width:32em;margin:3em auto;padding:0 1em\">\
+<h2>Sign in to RustDesk on this device? / 在这台设备上登录 RustDesk？</h2>\
+<p>Account / 账号: <b>{account}</b></p>\
+<p>Device / 设备: <b>{device}</b></p>\
+<p>Allow only if you just started this sign-in on that device yourself. \
+If someone sent you this link, refuse: they would get your account.<br>\
+只有在你刚刚亲自在这台设备上点了登录时才允许。如果这个链接是别人发给你的，请拒绝，否则对方会拿到你的账号。</p>\
+<form method=\"post\" action=\"confirm\">\
+<input type=\"hidden\" name=\"state\" value=\"{state}\">\
+<input type=\"hidden\" name=\"nonce\" value=\"{nonce}\">\
+<button type=\"submit\" name=\"allow\" value=\"1\">Allow / 允许</button> \
+<button type=\"submit\" name=\"allow\" value=\"0\">Refuse / 拒绝</button>\
+</form></body></html>",
+        account = escape_html(&user.username),
+        device = escape_html(&device),
+        state = escape_html(state_code),
+        nonce = escape_html(nonce),
+    ))
+}
+
+fn escape_html(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 fn valid_device_uuid(value: &str) -> bool {
@@ -517,6 +703,16 @@ pub(crate) struct PollQuery {
     id: String,
     #[serde(default)]
     uuid: String,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ConfirmForm {
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    nonce: String,
+    #[serde(default)]
+    allow: String,
 }
 
 #[derive(Deserialize)]

@@ -371,7 +371,7 @@ async fn check_password(state: &AppState, password: String, stored: Option<Strin
     .await
     .unwrap_or(false)
 }
-fn check_limit(state: &AppState, key: &str) -> Result<(), Response> {
+pub(crate) fn check_limit(state: &AppState, key: &str) -> Result<(), Response> {
     match state.inner().db.login_limited(key, now()) {
         Ok(true) => Err(json_error(StatusCode::TOO_MANY_REQUESTS, "Too many attempts")),
         Ok(false) => Ok(()),

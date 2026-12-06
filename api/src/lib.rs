@@ -107,6 +107,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/oidc/auth", post(oidc::auth))
         .route("/api/oidc/auth-query", get(oidc::query))
         .route("/api/oidc/callback", get(oidc::callback))
+        .route("/api/oidc/confirm", post(oidc::confirm))
         .route("/api/console/oidc", get(oidc::list).post(oidc::save))
         .route(
             "/api/console/relays",
