@@ -233,6 +233,46 @@ pub fn bootstrap_admin(
     Ok(AdminBootstrap::Created)
 }
 
+/// Asks the API listening on `listen` for `/api/health`, with no HTTP client
+/// library, which the container image does not have.
+pub fn health_check(listen: &str) -> Result<(), String> {
+    use std::io::{Read, Write};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream, ToSocketAddrs};
+    use std::time::Duration;
+
+    let mut addr = listen
+        .to_socket_addrs()
+        .map_err(|err| format!("{listen}: {err}"))?
+        .next()
+        .ok_or_else(|| format!("{listen}: no address"))?;
+    if addr.ip().is_unspecified() {
+        addr.set_ip(if addr.is_ipv4() {
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        } else {
+            IpAddr::V6(Ipv6Addr::LOCALHOST)
+        });
+    }
+    let timeout = Duration::from_secs(3);
+    let mut stream =
+        TcpStream::connect_timeout(&addr, timeout).map_err(|err| format!("{addr}: {err}"))?;
+    stream.set_read_timeout(Some(timeout)).map_err(|err| err.to_string())?;
+    stream.set_write_timeout(Some(timeout)).map_err(|err| err.to_string())?;
+    stream
+        .write_all(b"GET /api/health HTTP/1.0\r\nHost: localhost\r\n\r\n")
+        .map_err(|err| err.to_string())?;
+    let mut response = String::new();
+    stream
+        .take(4096)
+        .read_to_string(&mut response)
+        .map_err(|err| err.to_string())?;
+    let status = response.split_whitespace().nth(1).unwrap_or("");
+    if status == "200" && response.contains("\"ok\":true") {
+        Ok(())
+    } else {
+        Err(format!("unhealthy: {}", response.lines().next().unwrap_or("")))
+    }
+}
+
 pub async fn serve(config: ServeConfig) -> Result<(), String> {
     let state = AppState::open(&config.data_dir, config.allow_register, config.trust_proxy)?
         .with_rendezvous(&config.id_server, &config.relay_server);

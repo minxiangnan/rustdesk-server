@@ -143,6 +143,23 @@ async fn first_user_is_admin_and_second_register_is_closed() {
 }
 
 #[tokio::test]
+async fn the_health_command_tells_a_running_api_from_a_dead_one() {
+    let api = spawn(false).await;
+    let listen = api.base.trim_start_matches("http://").to_owned();
+    let healthy = tokio::task::spawn_blocking(move || hbbs_api::health_check(&listen))
+        .await
+        .unwrap();
+    assert!(healthy.is_ok(), "{healthy:?}");
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead = closed.local_addr().unwrap().to_string();
+    drop(closed);
+    let unhealthy = tokio::task::spawn_blocking(move || hbbs_api::health_check(&dead))
+        .await
+        .unwrap();
+    assert!(unhealthy.is_err());
+}
+
+#[tokio::test]
 async fn an_admin_frees_a_device_id_another_account_claimed() {
     let api = spawn(true).await;
     let admin: Value = register(&api, "alice", "password-1", "111", "uuid-alice")

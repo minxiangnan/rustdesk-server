@@ -39,6 +39,14 @@ services:
     command: ["--listen", "0.0.0.0:21114", "--data-dir", "/data"]
     ports:
       - "127.0.0.1:21114:21114"
+    # The image has no curl: the binary asks itself. `docker ps` shows
+    # unhealthy; compose restarts the container only when it exits.
+    healthcheck:
+      test: ["CMD", "hbbs-api", "health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
     volumes:
       - ./data:/data
     environment:
