@@ -433,6 +433,9 @@ pub(crate) fn login_json(
                 "This ID is already registered to another account",
             ));
         }
+        Ok(FinishLogin::TooManyDevices) => {
+            return Err(json_error(StatusCode::BAD_REQUEST, "Too many devices"));
+        }
         Err(err) => {
             log::error!("finish login failed: {err}");
             return Err(json_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"));

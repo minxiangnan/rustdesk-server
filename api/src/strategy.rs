@@ -185,6 +185,13 @@ impl Db {
         check_options(options)?;
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(|err| err.to_string())?;
+        crate::db::below_limit(
+            &tx,
+            "strategies",
+            "1",
+            crate::db::STRATEGY_LIMIT,
+            "Too many strategies",
+        )?;
         let stamp = next_stamp(&tx, now)?;
         tx.execute(
             "INSERT INTO strategies (name, options, updated_at) VALUES (?, ?, ?)",

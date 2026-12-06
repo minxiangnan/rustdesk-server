@@ -143,6 +143,45 @@ async fn first_user_is_admin_and_second_register_is_closed() {
 }
 
 #[tokio::test]
+async fn an_admin_frees_a_device_id_another_account_claimed() {
+    let api = spawn(true).await;
+    let admin: Value = register(&api, "alice", "password-1", "111", "uuid-alice")
+        .await
+        .json()
+        .await
+        .unwrap();
+    let admin = token_of(&admin);
+    // bob signs in first with the ID of a device he does not have.
+    let bob: Value = register(&api, "bob", "password-1", "333", "uuid-fake")
+        .await
+        .json()
+        .await
+        .unwrap();
+    let bob = token_of(&bob);
+    let turned_away = login(&api, "alice", "password-1", "333", "uuid-real").await;
+    assert_eq!(turned_away.status(), 409);
+
+    let not_admin = authed(&api, "DELETE", "/api/console/devices/333", &bob, None).await;
+    assert_eq!(not_admin.status(), 403);
+    let deleted = authed(&api, "DELETE", "/api/console/devices/333", &admin, None).await;
+    assert_eq!(deleted.status(), 200);
+    let gone = authed(&api, "DELETE", "/api/console/devices/333", &admin, None).await;
+    assert_eq!(gone.status(), 404);
+    // bob's sign-in on that ID ended with it.
+    let trust = authed(
+        &api,
+        "POST",
+        "/api/account-trust/token",
+        &bob,
+        Some(json!({"peer_id": "111"})),
+    )
+    .await;
+    assert_eq!(trust.status(), 401);
+    let real = login(&api, "alice", "password-1", "333", "uuid-real").await;
+    assert_eq!(real.status(), 200);
+}
+
+#[tokio::test]
 async fn a_signed_in_device_is_given_the_servers_and_the_hbbs_key() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("id_ed25519.pub"), "hbbs-public-key=\n").unwrap();

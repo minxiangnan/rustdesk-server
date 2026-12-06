@@ -363,6 +363,15 @@ function renderDevices() {
     form.appendChild(h('label', { for: 'dev-enabled', text: 'Enabled' }));
     form.appendChild(enabled);
     form.appendChild(h('button', { type: 'submit', text: 'Save device' }));
+    const remove = h('button', { type: 'button', text: 'Delete device' });
+    remove.addEventListener('click', function () {
+      const value = id.value.trim();
+      if (!value) { setMessage('Enter the device ID to delete'); return; }
+      if (!window.confirm('Delete device ' + value + '? Its sign-in ends, and the device that really has this ID can sign in with it again.')) return;
+      call('DELETE', '/api/console/devices/' + encodeURIComponent(value))
+        .then(function () { return renderDevices(); }).catch(function (err) { setMessage(err.message); });
+    });
+    form.appendChild(remove);
     form.addEventListener('submit', function (event) {
       event.preventDefault();
       const body = {};

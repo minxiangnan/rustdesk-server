@@ -147,6 +147,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/console/devices", get(console::devices))
         .route("/api/console/devices/:id/assign", post(console::device_assign))
+        .route("/api/console/devices/:id", delete(console::device_delete))
         .route("/api/console/strategies", get(strategy::list).post(strategy::add))
         .route(
             "/api/console/strategies/:name",

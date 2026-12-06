@@ -12,6 +12,12 @@ const OIDC_MAX_PENDING: i64 = 100;
 /// The `result` of a sign-in the user allowed on the confirmation page. The
 /// session is made when the device collects it, so no token is stored here.
 pub(crate) const OIDC_ALLOWED: &str = "allowed";
+/// The lists read these back whole and refuse when there are more, so adding
+/// one more is refused instead: past the limit, every read of that list failed.
+pub(crate) const USER_GROUP_LIMIT: i64 = 500;
+pub(crate) const DEVICE_GROUP_LIMIT: i64 = 500;
+pub(crate) const STRATEGY_LIMIT: i64 = 500;
+pub(crate) const BOUND_DEVICE_LIMIT: i64 = 5000;
 
 /// A session lasts this long after it was last used. A signed-in device that
 /// keeps running keeps its session: same-account trust is checked with the
@@ -51,6 +57,26 @@ pub struct Session {
 pub enum FinishLogin {
     Ok,
     IdTaken,
+    TooManyDevices,
+}
+
+/// Refuses an insert that would take `table` past `limit` rows matching `filter`.
+pub(crate) fn below_limit(
+    conn: &Connection,
+    table: &str,
+    filter: &str,
+    limit: i64,
+    message: &str,
+) -> Result<(), String> {
+    let count: i64 = conn
+        .query_row(&format!("SELECT COUNT(*) FROM {table} WHERE {filter}"), [], |row| {
+            row.get(0)
+        })
+        .map_err(|err| err.to_string())?;
+    if count >= limit {
+        return Err(format!("bad: {message}"));
+    }
+    Ok(())
 }
 
 pub(crate) enum Consume {
@@ -381,6 +407,9 @@ impl Db {
                 if stored_uuid != UNBOUND_UUID && stored_uuid != uuid {
                     return Ok(FinishLogin::IdTaken);
                 }
+                if stored_uuid == UNBOUND_UUID && !bound_device_room(&tx)? {
+                    return Ok(FinishLogin::TooManyDevices);
+                }
                 if owner == user_id {
                     tx.execute(
                         "UPDATE devices SET user_id = ?, uuid = ?, info = ?, last_seen = ? WHERE id = ?",
@@ -400,6 +429,9 @@ impl Db {
                     .map_err(|err| err.to_string())?;
                 id
             } else {
+                if !bound_device_room(&tx)? {
+                    return Ok(FinishLogin::TooManyDevices);
+                }
                 tx.execute(
                     "INSERT INTO devices (user_id, rustdesk_id, uuid, info, last_seen, trust_enabled, created_at)
                      VALUES (?, ?, ?, ?, ?, 1, ?)",
@@ -1282,6 +1314,20 @@ fn put_setting(conn: &Connection, key: &str, value: &str) -> Result<(), String> 
     Ok(())
 }
 
+fn bound_device_room(conn: &Connection) -> Result<bool, String> {
+    match below_limit(
+        conn,
+        "devices",
+        "uuid != ''",
+        BOUND_DEVICE_LIMIT,
+        "Too many devices",
+    ) {
+        Ok(()) => Ok(true),
+        Err(err) if err.starts_with("bad: ") => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
 fn ensure_columns(conn: &Connection) -> Result<(), String> {
     add_column(conn, "oidc_logins", "user_id", "INTEGER NOT NULL DEFAULT 0")?;
     add_column(conn, "oidc_logins", "confirm_hash", "TEXT NOT NULL DEFAULT ''")?;
@@ -1388,6 +1434,18 @@ fn read_user(row: &rusqlite::Row<'_>) -> rusqlite::Result<User> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_group_past_the_limit_is_refused_and_the_list_still_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("hbbs-api.sqlite3")).unwrap();
+        for n in 0..DEVICE_GROUP_LIMIT {
+            db.insert_device_group(&format!("g{n}"), "", 1).unwrap();
+        }
+        let refused = db.insert_device_group("one-more", "", 1).unwrap_err();
+        assert_eq!(refused, "bad: Too many device groups");
+        assert!(db.console_device_groups().is_ok());
+    }
 
     #[test]
     fn old_database_gains_device_and_group_columns() {

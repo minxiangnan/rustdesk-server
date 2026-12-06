@@ -219,7 +219,7 @@ impl Db {
     pub(crate) fn shared_profiles(&self, user_id: i64, is_admin: bool) -> Result<Vec<(Book, i64)>, String> {
         let conn = self.lock()?;
         let mut stmt = conn
-            .prepare(&format!("{BOOK_LIST_SQL} ORDER BY b.name LIMIT 500"))
+            .prepare(&format!("{BOOK_LIST_SQL} ORDER BY b.name"))
             .map_err(|err| err.to_string())?;
         let rows = stmt
             .query_map([], read_book)
@@ -248,6 +248,11 @@ impl Db {
                 Access::None => continue,
             };
             found.push((book, rule));
+            // The cap counts books this user can see. Taken before the access
+            // check, it left out visible books once the server had 500 others.
+            if found.len() >= SHARED_PROFILE_LIMIT {
+                break;
+            }
         }
         Ok(found)
     }
@@ -550,6 +555,13 @@ impl Db {
 
     pub(crate) fn create_group(&self, name: &str, now: i64) -> Result<(), String> {
         let conn = self.lock()?;
+        crate::db::below_limit(
+            &conn,
+            "user_groups",
+            "1",
+            crate::db::USER_GROUP_LIMIT,
+            "Too many user groups",
+        )?;
         conn.execute(
             "INSERT INTO user_groups (name, created_at) VALUES (?, ?)",
             params![name, now],
@@ -581,6 +593,8 @@ const BOOK_SQL: &str = "SELECT b.id, b.guid, b.name, b.owner_id, u.username, b.p
 
 const BOOK_SQL_BY_ID: &str = "SELECT b.id, b.guid, b.name, b.owner_id, u.username, b.personal, b.note, b.password
      FROM ab_books b JOIN users u ON u.id = b.owner_id WHERE b.id = ?";
+
+const SHARED_PROFILE_LIMIT: usize = 500;
 
 const BOOK_LIST_SQL: &str = "SELECT b.id, b.guid, b.name, b.owner_id, u.username, b.personal, b.note, b.password
      FROM ab_books b JOIN users u ON u.id = b.owner_id WHERE b.personal = 0";

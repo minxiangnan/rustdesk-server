@@ -315,6 +315,13 @@ impl Db {
 
     pub(crate) fn insert_user_group(&self, name: &str, note: &str, now: i64) -> Result<(), String> {
         let conn = self.lock()?;
+        crate::db::below_limit(
+            &conn,
+            "user_groups",
+            "1",
+            crate::db::USER_GROUP_LIMIT,
+            "Too many user groups",
+        )?;
         conn.execute(
             "INSERT INTO user_groups (name, note, created_at) VALUES (?, ?, ?)",
             params![name, note, now],
@@ -402,6 +409,13 @@ impl Db {
 
     pub(crate) fn insert_device_group(&self, name: &str, note: &str, now: i64) -> Result<(), String> {
         let conn = self.lock()?;
+        crate::db::below_limit(
+            &conn,
+            "device_groups",
+            "1",
+            crate::db::DEVICE_GROUP_LIMIT,
+            "Too many device groups",
+        )?;
         conn.execute(
             "INSERT INTO device_groups (name, note, created_at) VALUES (?, ?, ?)",
             params![name, note, now],
@@ -508,6 +522,30 @@ impl Db {
         }
         tx.commit().map_err(|err| err.to_string())?;
         Ok(())
+    }
+
+    /// Removes a device and the sessions bound to it, so the device that really
+    /// has this ID can sign in with it. A login from any account could claim an
+    /// ID first, and the real device was then turned away as a takeover.
+    pub(crate) fn delete_device(&self, rustdesk_id: &str) -> Result<(), String> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(|err| err.to_string())?;
+        let Some(id): Option<i64> = tx
+            .query_row(
+                "SELECT id FROM devices WHERE rustdesk_id = ?",
+                [rustdesk_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|err| err.to_string())?
+        else {
+            return Err("notfound: Device not found".to_owned());
+        };
+        tx.execute("DELETE FROM sessions WHERE device_id = ?", [id])
+            .map_err(|err| err.to_string())?;
+        tx.execute("DELETE FROM devices WHERE id = ?", [id])
+            .map_err(|err| err.to_string())?;
+        tx.commit().map_err(|err| err.to_string())
     }
 }
 
