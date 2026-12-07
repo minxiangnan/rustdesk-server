@@ -37,12 +37,18 @@ your-name.example.net {
 }
 ```
 
-4. 客户端填写 ID 服务器 `your-name.example.net`、Key（hbbs 数据目录里的 `id_ed25519.pub`）、API 服务器 `https://your-name.example.net`，然后用上面的用户名和密码登录。
+4. 每台设备（Windows、macOS、Android）在登录框里填三样：服务器 `your-name.example.net`、用户名、密码。
+
+   - 服务器地址前面的 `https://` 可以不写，会自动补上。
+   - HTTPS 在 443 端口时不用写端口。
+   - 宽带封了 443、改用别的端口时写上端口，比如 `your-name.example.net:8443`。不要把 HTTPS 放在 21114 上，客户端会把 `https://…:21114` 改成 443。
+
+   登录成功后，客户端向账号服务要 ID 服务器、中继服务器和 Key（hbbs 数据目录里的 `id_ed25519.pub`）并自动填好，不用手填。之后它会实际连一次 ID 服务器（21116）和中继服务器（21117），连不上就提示是哪个地址。
 
 ## What this version does
 
 - Username and password accounts. The first account is the admin. There is no default password.
-- A device is bound when that account logs in on it. Logging out removes it from the other devices' lists.
+- A device is bound when that account logs in on it. Logging out removes it from the other devices' lists. The server keeps what an admin set on the device (disabled, group, strategy, note), so signing in again does not undo it.
 - The existing client **Accessible devices** tab lists the caller's devices, plus devices an access rule grants. With no rule, `GET /api/users` and `GET /api/peers` still return only the caller, including when that caller is the admin.
 - The green online dot is still hbbs answering `OnlineRequest`. `status: 1` in the API means the device is enabled, which is what the client already expects. It is not the online dot.
 - The legacy address book (`GET`/`POST /api/ab`) is still stored per account. The first call to `POST /api/ab/personal` copies it into My address book when that book is empty, then the client uses the shared-book API. See [Shared address books](#shared-address-books).
@@ -109,13 +115,18 @@ your-name.example.net {
 }
 ```
 
-On each client:
+On each client, type the server address, the username, and the password in the sign-in dialog. After the sign-in, the client asks `GET /api/client-config` for:
 
-- ID server: `your-name.example.net`
-- Key: the contents of `id_ed25519.pub` from the hbbs data directory
-- API server: `https://your-name.example.net`
+- the ID server and relay server, from `HBBS_API_ID_SERVER` and `HBBS_API_RELAY_SERVER`. Compose sets both from `RELAY_HOST`.
+- the key, read from `id_ed25519.pub` in the data directory hbbs shares with the API.
 
-The client would otherwise derive `http://your-name.example.net:21114`. Do not use that. The trust public key is pinned from the login response, and a plain HTTP connection can be rewritten by anything on the path.
+It then saves them with the API address, and opens a TCP connection to the ID server and the relay to check that this device reaches them.
+
+The settings are taken only over https, or plain http to a loopback or private address, because they decide which server and key the device trusts.
+
+A build that hides the server settings keeps its own servers. A server without `/api/client-config` leaves the settings made by hand.
+
+Without an address in the dialog, the client would derive `http://your-name.example.net:21114`. Do not use that. The trust public key is pinned from the login response, and a plain HTTP connection can be rewritten by anything on the path.
 
 Start hbbs with the relay name, not a cached public IP:
 
@@ -131,7 +142,7 @@ Relay bandwidth is already above a 1 MB/s uplink at the hbbr defaults. Nothing t
 
 ## Client
 
-Log in with the username and password. The device shows up for the other devices on that account under Accessible devices. The password screen on desktop, and the Account section on Android, has **Let devices on this account connect without a password**. It is on until set to off. Logging out clears the token and the pinned key.
+Log in with the username and password. The device shows up for the other devices on that account under Accessible devices. The password screen on desktop, and the Account section on Android, has **Let devices on this account connect without a password**. It is on until set to off. Logging out clears the token and the pinned key. The client does not send the account token to hbbs, only to the API server, and it uses same-account trust only when the API server is reached over https (or at a loopback or private address) and the connection to the other device is encrypted, which needs the Key from step 4 to be set.
 
 The connection carries the token in `LoginRequest.account_trust_token` (protobuf field 20). Older clients leave it empty and use the password as before.
 
@@ -141,7 +152,7 @@ The connection carries the token in `LoginRequest.account_trust_token` (protobuf
 - Heartbeats and sysinfo updates do not create devices. Both the id and the uuid stored at login have to match.
 - The same id with a different uuid is rejected, so a different installation cannot take over an id. The same id and the same uuid can move to another account; that is the same installation logging in as someone else, and the previous session for that device is revoked.
 - Strategy pushes cannot write `enable-account-trust`, `account-trust-pubkey`, or `account-access-token`.
-- The access token is 32 random bytes. The database stores its SHA-256. It expires after 30 days.
+- The access token is 32 random bytes. The database stores its SHA-256. It expires 30 days after it was last used. Using it, or a heartbeat from the device it is bound to, pushes the end back, so a signed-in device that keeps running stays signed in. Same-account trust is checked with the controlled device's own token, so a fixed 30 days would have ended trust on an unattended machine a month after sign-in.
 - Usernames are 1–64 characters from `A-Za-z0-9._-`. Passwords are 8–128 characters.
 
 ## Manual test
@@ -276,7 +287,7 @@ LDAP is not a separate call in this client. Checking a password against a direct
 
 ### Manual test: OpenID Connect
 
-1. At the login service, register a client whose redirect URL is `https://your-name.example:21114/api/oidc/callback`.
+1. At the login service, register a client whose redirect URL is `https://your-name.example.net/api/oidc/callback` (the same origin as the API server set in the client; 21114 is not published).
 2. On the OIDC page, save the name, issuer URL, client id, client secret, and that redirect URL.
 3. In the client, the sign-in dialog should show that name. Choose it, sign in at the login service, and close the browser window. The client should show the device list.
 4. Sign in again with the same login service. It should be the same account, not a second one.

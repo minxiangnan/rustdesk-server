@@ -143,6 +143,108 @@ async fn first_user_is_admin_and_second_register_is_closed() {
 }
 
 #[tokio::test]
+async fn the_health_command_tells_a_running_api_from_a_dead_one() {
+    let api = spawn(false).await;
+    let listen = api.base.trim_start_matches("http://").to_owned();
+    let healthy = tokio::task::spawn_blocking(move || hbbs_api::health_check(&listen))
+        .await
+        .unwrap();
+    assert!(healthy.is_ok(), "{healthy:?}");
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead = closed.local_addr().unwrap().to_string();
+    drop(closed);
+    let unhealthy = tokio::task::spawn_blocking(move || hbbs_api::health_check(&dead))
+        .await
+        .unwrap();
+    assert!(unhealthy.is_err());
+}
+
+#[tokio::test]
+async fn an_admin_frees_a_device_id_another_account_claimed() {
+    let api = spawn(true).await;
+    let admin: Value = register(&api, "alice", "password-1", "111", "uuid-alice")
+        .await
+        .json()
+        .await
+        .unwrap();
+    let admin = token_of(&admin);
+    // bob signs in first with the ID of a device he does not have.
+    let bob: Value = register(&api, "bob", "password-1", "333", "uuid-fake")
+        .await
+        .json()
+        .await
+        .unwrap();
+    let bob = token_of(&bob);
+    let turned_away = login(&api, "alice", "password-1", "333", "uuid-real").await;
+    assert_eq!(turned_away.status(), 409);
+
+    let not_admin = authed(&api, "DELETE", "/api/console/devices/333", &bob, None).await;
+    assert_eq!(not_admin.status(), 403);
+    let deleted = authed(&api, "DELETE", "/api/console/devices/333", &admin, None).await;
+    assert_eq!(deleted.status(), 200);
+    let gone = authed(&api, "DELETE", "/api/console/devices/333", &admin, None).await;
+    assert_eq!(gone.status(), 404);
+    // bob's sign-in on that ID ended with it.
+    let trust = authed(
+        &api,
+        "POST",
+        "/api/account-trust/token",
+        &bob,
+        Some(json!({"peer_id": "111"})),
+    )
+    .await;
+    assert_eq!(trust.status(), 401);
+    let real = login(&api, "alice", "password-1", "333", "uuid-real").await;
+    assert_eq!(real.status(), 200);
+}
+
+#[tokio::test]
+async fn a_signed_in_device_is_given_the_servers_and_the_hbbs_key() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("id_ed25519.pub"), "hbbs-public-key=\n").unwrap();
+    let state = hbbs_api::AppState::open(dir.path(), false, false)
+        .unwrap()
+        .with_rendezvous("rd.example.net", "rd.example.net:21117");
+    let app = hbbs_api::router(state.clone()).into_make_service_with_connect_info::<SocketAddr>();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let api = TestApi {
+        base: format!("http://{addr}"),
+        dir,
+        state,
+        task,
+    };
+
+    let anonymous = client()
+        .get(format!("{}/api/client-config", api.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anonymous.status(), 401);
+
+    register(&api, "alice", "password-1", "111", "uuid-alice").await;
+    let signed_in: Value = login(&api, "alice", "password-1", "111", "uuid-alice")
+        .await
+        .json()
+        .await
+        .unwrap();
+    let response = authed(&api, "GET", "/api/client-config", &token_of(&signed_in), None).await;
+    assert_eq!(response.status(), 200);
+    let config: Value = response.json().await.unwrap();
+    assert_eq!(
+        config,
+        json!({
+            "host": "rd.example.net",
+            "relay": "rd.example.net:21117",
+            "key": "hbbs-public-key="
+        })
+    );
+}
+
+#[tokio::test]
 async fn wrong_password_matches_unknown_user_and_then_rate_limits() {
     let api = spawn(false).await;
     register(&api, "alice", "password-1", "111", "uuid-alice").await;
@@ -271,14 +373,14 @@ async fn current_user_peers_and_legacy_address_book() {
         .send()
         .await
         .unwrap();
-    assert_eq!(missing.text().await.unwrap(), "ID_NOT_FOUND");
+    assert_eq!(missing.text().await.unwrap(), "NOT_BOUND");
     let wrong_uuid = client()
         .post(format!("{}/api/sysinfo", api.base))
         .json(&json!({"id": "111", "uuid": "other", "hostname": "no"}))
         .send()
         .await
         .unwrap();
-    assert_eq!(wrong_uuid.text().await.unwrap(), "ID_NOT_FOUND");
+    assert_eq!(wrong_uuid.text().await.unwrap(), "NOT_BOUND");
     let updated = client()
         .post(format!("{}/api/sysinfo", api.base))
         .json(&json!({"id": "111", "uuid": "uuid-alice", "hostname": "office", "os": "Ubuntu / 22.04"}))
@@ -1368,6 +1470,213 @@ async fn device_strategy_replaces_user_and_group_and_is_sent_once() {
 }
 
 #[tokio::test]
+async fn peer_add_accepts_what_the_client_sends() {
+    let api = spawn(true).await;
+    let alice = register(&api, "alice", "password-1", "111", "uuid-a").await;
+    let alice: Value = alice.json().await.unwrap();
+    let token = token_of(&alice);
+    let personal = authed(&api, "POST", "/api/ab/personal", &token, None).await;
+    let personal: Value = personal.json().await.unwrap();
+    let guid = personal["guid"].as_str().unwrap().to_owned();
+    // The shape of Peer.toJson() in the Flutter client for a device taken from
+    // Recent sessions: every key is present and same_server is null.
+    let added = authed(
+        &api,
+        "POST",
+        &format!("/api/ab/peer/add/{guid}"),
+        &token,
+        Some(json!({
+            "id": "222",
+            "hash": "",
+            "password": "",
+            "username": "user",
+            "hostname": "desk",
+            "platform": "Windows",
+            "alias": "",
+            "tags": [],
+            "forceAlwaysRelay": "false",
+            "rdpPort": "",
+            "rdpUsername": "",
+            "loginName": "",
+            "device_group_name": "",
+            "note": "",
+            "same_server": null
+        })),
+    )
+    .await;
+    assert_eq!(added.status(), 200);
+    let wrong = authed(
+        &api,
+        "POST",
+        &format!("/api/ab/peer/add/{guid}"),
+        &token,
+        Some(json!({"id": "333", "same_server": "yes"})),
+    )
+    .await;
+    assert_eq!(wrong.status(), 400);
+}
+
+#[tokio::test]
+async fn emptied_personal_book_stays_empty() {
+    let api = spawn(true).await;
+    let alice = register(&api, "alice", "password-1", "111", "uuid-a").await;
+    let alice: Value = alice.json().await.unwrap();
+    let token = token_of(&alice);
+    let legacy = r#"{"tags":["home"],"peers":[{"id":"222","hash":"abc","alias":"desk"}]}"#;
+    let saved = authed(&api, "POST", "/api/ab", &token, Some(json!({"data": legacy}))).await;
+    assert_eq!(saved.status(), 200);
+    let personal = authed(&api, "POST", "/api/ab/personal", &token, None).await;
+    let personal: Value = personal.json().await.unwrap();
+    let guid = personal["guid"].as_str().unwrap().to_owned();
+
+    let gone = authed(&api, "DELETE", &format!("/api/ab/peer/{guid}"), &token, Some(json!(["222"]))).await;
+    assert_eq!(gone.status(), 200);
+    let untagged = authed(&api, "DELETE", &format!("/api/ab/tag/{guid}"), &token, Some(json!(["home", "never-there"]))).await;
+    assert_eq!(untagged.status(), 200);
+
+    // The client posts this on every address book refresh.
+    let again = authed(&api, "POST", "/api/ab/personal", &token, None).await;
+    let again: Value = again.json().await.unwrap();
+    assert_eq!(again["guid"], guid.as_str());
+    let peers = authed(
+        &api,
+        "POST",
+        &format!("/api/ab/peers?ab={guid}&current=1&pageSize=100"),
+        &token,
+        None,
+    )
+    .await;
+    let peers: Value = peers.json().await.unwrap();
+    assert_eq!(peers["total"], 0);
+    let tags = authed(&api, "POST", &format!("/api/ab/tags/{guid}"), &token, None).await;
+    let tags: Value = tags.json().await.unwrap();
+    assert_eq!(tags.as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn disabled_device_stays_disabled_across_logout() {
+    let api = spawn(true).await;
+    let alice = register(&api, "alice", "password-1", "111", "uuid-a").await;
+    let alice: Value = alice.json().await.unwrap();
+    let admin_token = token_of(&alice);
+    let second = login(&api, "alice", "password-1", "222", "uuid-b").await;
+    let second: Value = second.json().await.unwrap();
+    let second_token = token_of(&second);
+
+    let allowed = authed(&api, "POST", "/api/account-trust/token", &admin_token, Some(json!({"peer_id": "222"}))).await;
+    assert_eq!(allowed.status(), 200);
+    let disabled = authed(
+        &api,
+        "POST",
+        "/api/console/devices/222/assign",
+        &admin_token,
+        Some(json!({"enabled": false, "note": "lost laptop"})),
+    )
+    .await;
+    assert_eq!(disabled.status(), 200);
+    let denied = authed(&api, "POST", "/api/account-trust/token", &admin_token, Some(json!({"peer_id": "222"}))).await;
+    assert_eq!(denied.status(), 404);
+
+    // Signing out and in again used to give the device a fresh, enabled row.
+    let out = authed(&api, "POST", "/api/logout", &second_token, Some(json!({}))).await;
+    assert_eq!(out.status(), 200);
+    let heartbeat = client()
+        .post(format!("{}/api/sysinfo", api.base))
+        .body(json!({"id": "222", "uuid": "uuid-b", "hostname": "pc"}).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(heartbeat.text().await.unwrap(), "NOT_BOUND");
+    let empty_uuid = client()
+        .post(format!("{}/api/sysinfo", api.base))
+        .body(json!({"id": "222", "uuid": "", "hostname": "pc"}).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_uuid.text().await.unwrap(), "NOT_BOUND");
+    let listed = authed(&api, "GET", "/api/console/devices", &admin_token, None).await;
+    let listed: Value = listed.json().await.unwrap();
+    assert!(!listed["data"].as_array().unwrap().iter().any(|device| device["id"] == "222"));
+
+    let back = login(&api, "alice", "password-1", "222", "uuid-b").await;
+    assert_eq!(back.status(), 200);
+    let still_denied = authed(&api, "POST", "/api/account-trust/token", &admin_token, Some(json!({"peer_id": "222"}))).await;
+    assert_eq!(still_denied.status(), 404);
+    let listed = authed(&api, "GET", "/api/console/devices", &admin_token, None).await;
+    let listed: Value = listed.json().await.unwrap();
+    let device = listed["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|device| device["id"] == "222")
+        .unwrap();
+    assert_eq!(device["enabled"], false);
+    assert_eq!(device["note"], "lost laptop");
+}
+
+#[tokio::test]
+async fn toolbar_note_and_multi_line_note_are_stored() {
+    let api = spawn(true).await;
+    let alice = register(&api, "alice", "password-1", "111", "uuid-alice").await;
+    let alice: Value = alice.json().await.unwrap();
+    let token = token_of(&alice);
+    let posted = client()
+        .post(format!("{}/api/audit/conn", api.base))
+        .json(&json!({"id": "111", "uuid": "uuid-alice", "nonce": "nonce-1", "session_id": 77, "action": "new"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(posted.status(), 200);
+
+    // What the session toolbar's Note sends: no nonce, uuid, or token.
+    let note = client()
+        .post(format!("{}/api/audit/conn", api.base))
+        .json(&json!({"id": "111", "session_id": 77, "note": "fixed the printer\nsecond line"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(note.status(), 200);
+    let other_session = client()
+        .post(format!("{}/api/audit/conn", api.base))
+        .json(&json!({"id": "111", "session_id": 78, "note": "x"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(other_session.status(), 404);
+    let no_session = client()
+        .post(format!("{}/api/audit/conn", api.base))
+        .json(&json!({"id": "111", "session_id": 0, "note": "x"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_session.status(), 400);
+
+    let listed = authed(&api, "GET", "/api/console/audit", &token, None).await;
+    let listed: Value = listed.json().await.unwrap();
+    assert!(listed["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["note"] == "fixed the printer\nsecond line"));
+}
+
+#[tokio::test]
+async fn junk_usernames_are_refused_before_the_rate_limit_table() {
+    let api = spawn(true).await;
+    let long = "a".repeat(70_000);
+    let refused = login(&api, &long, "password-1", "111", "uuid-a").await;
+    assert_eq!(refused.status(), 400);
+    let odd = login(&api, "no such user!", "password-1", "111", "uuid-a").await;
+    assert_eq!(odd.status(), 400);
+    let unknown = login(&api, "nobody", "password-1", "111", "uuid-a").await;
+    assert_eq!(unknown.status(), 401);
+    let missing = client().get(format!("{}/api/devices/cli", api.base)).send().await.unwrap();
+    assert_eq!(missing.status(), 404);
+    let missing: Value = missing.json().await.unwrap();
+    assert_eq!(missing["error"], "Not found");
+}
+
+#[tokio::test]
 async fn audit_post_is_stored_once_and_a_note_can_be_added() {
     let api = spawn(true).await;
     let alice = register(&api, "alice", "password-1", "111", "uuid-alice").await;
@@ -1794,7 +2103,7 @@ async fn oidc_sign_in_creates_its_own_account() {
             "op": "Local",
             "id": "444",
             "uuid": "uuid-oidc",
-            "deviceInfo": {"os": "linux", "name": "web"}
+            "deviceInfo": {"os": "linux", "name": "<i>web</i>"}
         }))
         .send()
         .await
@@ -1811,36 +2120,85 @@ async fn oidc_sign_in_creates_its_own_account() {
         .await
         .unwrap();
     let waiting: Value = waiting.json().await.unwrap();
-    assert!(waiting["body"].as_str().unwrap().contains("No authed oidc is found"));
+    assert!(waiting["error"].as_str().unwrap().contains("No authed oidc is found"));
+    // The login service sends the browser back to a page that names the device
+    // and waits to be allowed. Until then the device gets nothing.
     let page = client()
         .get(started["url"].as_str().unwrap())
         .send()
         .await
+        .unwrap()
+        .text()
+        .await
         .unwrap();
-    assert!(page.text().await.unwrap().contains("Signed in"));
-    let done = client()
+    assert!(page.contains("&lt;i&gt;web&lt;/i&gt; (linux) ID 444"));
+    assert!(!page.contains("<i>web</i>"));
+    let still_waiting: Value = client()
         .get(format!(
             "{}/api/oidc/auth-query?code={code}&id=444&uuid=uuid-oidc",
             api.base
         ))
         .send()
         .await
+        .unwrap()
+        .json()
+        .await
         .unwrap();
-    let done: Value = done.json().await.unwrap();
-    let inner: Value = serde_json::from_str(done["body"].as_str().unwrap()).unwrap();
-    assert_eq!(inner["type"], "access_token");
-    let name = inner["user"]["name"].as_str().unwrap();
-    assert_ne!(name, "alice");
-    let other = client()
+    assert!(still_waiting["error"].as_str().unwrap().contains("No authed oidc is found"));
+    let forged = client()
+        .post(format!("{}/api/oidc/confirm", api.base))
+        .form(&[("state", code), ("nonce", "guessed"), ("allow", "1")])
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(forged.contains("no longer valid"));
+    let allowed = allow_oidc(&api, &page).await;
+    assert!(allowed.contains("Signed in"));
+
+    for (id, uuid) in [("555", "uuid-other"), ("", "")] {
+        let other: Value = client()
+            .get(format!(
+                "{}/api/oidc/auth-query?code={code}&id={id}&uuid={uuid}",
+                api.base
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(other["error"].as_str().unwrap().contains("Device does not match"));
+    }
+    let done: Value = client()
         .get(format!(
-            "{}/api/oidc/auth-query?code={code}&id=555&uuid=uuid-other",
+            "{}/api/oidc/auth-query?code={code}&id=444&uuid=uuid-oidc",
             api.base
         ))
         .send()
         .await
+        .unwrap()
+        .json()
+        .await
         .unwrap();
-    let other: Value = other.json().await.unwrap();
-    assert!(other["body"].as_str().unwrap().contains("Device does not match"));
+    assert_eq!(done["type"], "access_token");
+    let name = done["user"]["name"].as_str().unwrap().to_owned();
+    assert_ne!(name, "alice");
+    // Collected once. The token is not kept for anyone polling later.
+    let collected: Value = client()
+        .get(format!(
+            "{}/api/oidc/auth-query?code={code}&id=444&uuid=uuid-oidc",
+            api.base
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(collected["access_token"].is_null());
 
     let again = client()
         .post(format!("{}/api/oidc/auth", api.base))
@@ -1853,9 +2211,12 @@ async fn oidc_sign_in_creates_its_own_account() {
         .get(again["url"].as_str().unwrap())
         .send()
         .await
+        .unwrap()
+        .text()
+        .await
         .unwrap();
-    assert!(page.status().is_success());
-    let second = client()
+    assert!(allow_oidc(&api, &page).await.contains("Signed in"));
+    let second: Value = client()
         .get(format!(
             "{}/api/oidc/auth-query?code={}&id=444&uuid=uuid-oidc",
             api.base,
@@ -1863,10 +2224,60 @@ async fn oidc_sign_in_creates_its_own_account() {
         ))
         .send()
         .await
+        .unwrap()
+        .json()
+        .await
         .unwrap();
-    let second: Value = second.json().await.unwrap();
-    let second: Value = serde_json::from_str(second["body"].as_str().unwrap()).unwrap();
     assert_eq!(second["user"]["name"], name);
+}
+
+/// Presses Allow on an OIDC confirmation page.
+async fn allow_oidc(api: &TestApi, page: &str) -> String {
+    let hidden = |name: &str| {
+        let marker = format!("name=\"{name}\" value=\"");
+        let start = page.find(&marker).unwrap() + marker.len();
+        page[start..start + page[start..].find('"').unwrap()].to_owned()
+    };
+    client()
+        .post(format!("{}/api/oidc/confirm", api.base))
+        .form(&[
+            ("state", hidden("state")),
+            ("nonce", hidden("nonce")),
+            ("allow", "1".to_owned()),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_anonymous_sign_in_start_is_bounded() {
+    let api = spawn(false).await;
+    let start = |body: String| {
+        let url = format!("{}/api/oidc/auth", api.base);
+        async move {
+            client()
+                .post(url)
+                .header("Content-Type", "application/json")
+                .body(body)
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+    let big = json!({"op": "Local", "id": "444", "uuid": "u", "deviceInfo": {"name": "x".repeat(5000)}});
+    let refused: Value = start(big.to_string()).await.json().await.unwrap();
+    assert_eq!(refused["error"], "Invalid request");
+    // As many starts as password sign-in attempts, the oversized one not counted.
+    for _ in 0..8 {
+        let unknown: Value = start(json!({"op": "Local"}).to_string()).await.json().await.unwrap();
+        assert_eq!(unknown["error"], "Unknown login option");
+    }
+    let limited = start(json!({"op": "Local"}).to_string()).await;
+    assert_eq!(limited.status(), 429);
 }
 
 async fn oidc_idp(port_tx: tokio::sync::oneshot::Sender<u16>) {

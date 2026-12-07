@@ -488,6 +488,23 @@ pub async fn device_assign(
     }
 }
 
+pub async fn device_delete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(response) = admin(&state, &headers) {
+        return response;
+    }
+    if !crate::trust::valid_id(id.trim()) {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid device id");
+    }
+    match state.inner().db.delete_device(id.trim()) {
+        Ok(()) => ok(),
+        Err(err) => fail(err),
+    }
+}
+
 fn admin(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
     let session = require_session(state, headers)?;
     if !session.is_admin {

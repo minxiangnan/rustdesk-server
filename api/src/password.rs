@@ -22,6 +22,8 @@ fn active_params() -> Result<Params, argon2::Error> {
 pub struct PasswordChecker {
     argon: Argon2<'static>,
     dummy: String,
+    /// Hashes run at once. Each takes 19 MiB and tens of milliseconds of CPU.
+    slots: tokio::sync::Semaphore,
 }
 
 impl PasswordChecker {
@@ -33,7 +35,17 @@ impl PasswordChecker {
             .hash_password(b"hbbs-api-dummy-password", &salt)
             .map_err(|err| err.to_string())?
             .to_string();
-        Ok(Self { argon, dummy })
+        Ok(Self {
+            argon,
+            dummy,
+            slots: tokio::sync::Semaphore::new(2),
+        })
+    }
+
+    /// Waits for a hash to be allowed to run. A burst of sign-ins then waits here
+    /// rather than holding every worker, or the memory of hundreds of hashes at once.
+    pub async fn slot(&self) -> Option<tokio::sync::SemaphorePermit<'_>> {
+        self.slots.acquire().await.ok()
     }
 
     pub fn hash(&self, password: &str) -> Result<String, String> {

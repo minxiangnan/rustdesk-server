@@ -1,5 +1,14 @@
 # hbbs, hbbr, and the account API. 21114 is published on localhost only.
 # Put HTTPS in front of it. See docs/account.md.
+
+# Docker keeps container output with no size limit by default, which on a
+# server that runs for years fills the disk. Each service keeps 5 x 10 MB.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
 services:
   hbbs:
     image: rustdesk/rustdesk-server:latest
@@ -13,6 +22,7 @@ services:
     depends_on:
       - hbbr
     restart: unless-stopped
+    logging: *logging
   hbbr:
     image: rustdesk/rustdesk-server:latest
     command: hbbr
@@ -21,6 +31,7 @@ services:
     ports:
       - 21117:21117
     restart: unless-stopped
+    logging: *logging
   hbbs-api:
     build:
       context: .
@@ -28,11 +39,29 @@ services:
     command: ["--listen", "0.0.0.0:21114", "--data-dir", "/data"]
     ports:
       - "127.0.0.1:21114:21114"
+    # The image has no curl: the binary asks itself. `docker ps` shows
+    # unhealthy; compose restarts the container only when it exits.
+    healthcheck:
+      test: ["CMD", "hbbs-api", "health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
     volumes:
       - ./data:/data
     environment:
       HBBS_API_DATA: /data
       HBBS_API_ALLOW_REGISTER: "0"
-      HBBS_API_ADMIN_USER: ${HBBS_API_ADMIN_USER:-}
-      HBBS_API_ADMIN_PASSWORD: ${HBBS_API_ADMIN_PASSWORD:-}
+      # 21114 is published on localhost only, so the only caller is the HTTPS
+      # proxy on this host. Without this every client has the proxy's address
+      # and the sign-in rate limit locks an account for everyone at once.
+      HBBS_API_TRUST_PROXY: ${HBBS_API_TRUST_PROXY:-1}
+      HBBS_API_ADMIN_USER: ${HBBS_API_ADMIN_USER:?set HBBS_API_ADMIN_USER in .env}
+      # Required: with no account, the first caller of /api/register is the admin.
+      HBBS_API_ADMIN_PASSWORD: ${HBBS_API_ADMIN_PASSWORD:?set HBBS_API_ADMIN_PASSWORD in .env, 8 characters or more}
+      # Signed-in clients are set to these, with the key hbbs keeps in ./data,
+      # so a device needs only this server's address, a name and a password.
+      HBBS_API_ID_SERVER: ${RELAY_HOST:?set RELAY_HOST to your DDNS name}
+      HBBS_API_RELAY_SERVER: ${RELAY_HOST:?set RELAY_HOST to your DDNS name}:21117
     restart: unless-stopped
+    logging: *logging

@@ -6,6 +6,7 @@
 
 mod ab;
 mod audit;
+mod client_config;
 mod ab_cmd;
 mod ab_db;
 mod ab_http;
@@ -44,6 +45,10 @@ pub(crate) struct Inner {
     pub(crate) passwords: PasswordChecker,
     pub(crate) allow_register: bool,
     pub(crate) trust_proxy: bool,
+    pub(crate) data_dir: PathBuf,
+    /// Handed to signed-in devices by `/api/client-config`.
+    pub(crate) id_server: String,
+    pub(crate) relay_server: String,
 }
 
 impl AppState {
@@ -57,6 +62,8 @@ pub struct ServeConfig {
     pub listen: String,
     pub allow_register: bool,
     pub trust_proxy: bool,
+    pub id_server: String,
+    pub relay_server: String,
 }
 
 impl AppState {
@@ -72,8 +79,21 @@ impl AppState {
                 passwords,
                 allow_register,
                 trust_proxy,
+                data_dir: data_dir.to_path_buf(),
+                id_server: String::new(),
+                relay_server: String::new(),
             }),
         })
+    }
+
+    /// The ID and relay servers signed-in devices are told to use. Called once,
+    /// before the state is shared.
+    pub fn with_rendezvous(mut self, id_server: &str, relay_server: &str) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.id_server = id_server.trim().to_owned();
+            inner.relay_server = relay_server.trim().to_owned();
+        }
+        self
     }
 }
 
@@ -83,9 +103,11 @@ pub fn router(state: AppState) -> Router {
         .route("/api/login-options", get(http::login_options))
         .route("/api/register", post(http::register))
         .route("/api/login", post(http::login))
+        .route("/api/client-config", get(client_config::get))
         .route("/api/oidc/auth", post(oidc::auth))
         .route("/api/oidc/auth-query", get(oidc::query))
         .route("/api/oidc/callback", get(oidc::callback))
+        .route("/api/oidc/confirm", post(oidc::confirm))
         .route("/api/console/oidc", get(oidc::list).post(oidc::save))
         .route(
             "/api/console/relays",
@@ -125,6 +147,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/console/devices", get(console::devices))
         .route("/api/console/devices/:id/assign", post(console::device_assign))
+        .route("/api/console/devices/:id", delete(console::device_delete))
         .route("/api/console/strategies", get(strategy::list).post(strategy::add))
         .route(
             "/api/console/strategies/:name",
@@ -168,6 +191,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/account-trust/token", post(http::trust_token))
         .route("/api/account-trust/verify", post(http::trust_verify))
         .route("/api/account-trust/setting", post(http::trust_setting))
+        .fallback(http::not_found)
         .layer(DefaultBodyLimit::max(1_100_000))
         .with_state(state)
 }
@@ -209,8 +233,56 @@ pub fn bootstrap_admin(
     Ok(AdminBootstrap::Created)
 }
 
+/// Asks the API listening on `listen` for `/api/health`, with no HTTP client
+/// library, which the container image does not have.
+pub fn health_check(listen: &str) -> Result<(), String> {
+    use std::io::{Read, Write};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream, ToSocketAddrs};
+    use std::time::Duration;
+
+    let mut addr = listen
+        .to_socket_addrs()
+        .map_err(|err| format!("{listen}: {err}"))?
+        .next()
+        .ok_or_else(|| format!("{listen}: no address"))?;
+    if addr.ip().is_unspecified() {
+        addr.set_ip(if addr.is_ipv4() {
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        } else {
+            IpAddr::V6(Ipv6Addr::LOCALHOST)
+        });
+    }
+    let timeout = Duration::from_secs(3);
+    let mut stream =
+        TcpStream::connect_timeout(&addr, timeout).map_err(|err| format!("{addr}: {err}"))?;
+    stream.set_read_timeout(Some(timeout)).map_err(|err| err.to_string())?;
+    stream.set_write_timeout(Some(timeout)).map_err(|err| err.to_string())?;
+    stream
+        .write_all(b"GET /api/health HTTP/1.0\r\nHost: localhost\r\n\r\n")
+        .map_err(|err| err.to_string())?;
+    let mut response = String::new();
+    stream
+        .take(4096)
+        .read_to_string(&mut response)
+        .map_err(|err| err.to_string())?;
+    let status = response.split_whitespace().nth(1).unwrap_or("");
+    if status == "200" && response.contains("\"ok\":true") {
+        Ok(())
+    } else {
+        Err(format!("unhealthy: {}", response.lines().next().unwrap_or("")))
+    }
+}
+
 pub async fn serve(config: ServeConfig) -> Result<(), String> {
-    let state = AppState::open(&config.data_dir, config.allow_register, config.trust_proxy)?;
+    let state = AppState::open(&config.data_dir, config.allow_register, config.trust_proxy)?
+        .with_rendezvous(&config.id_server, &config.relay_server);
+    if state.inner.db.user_count()? == 0 {
+        log::warn!(
+            "there is no account yet: the first caller of /api/register becomes the admin. \
+             Set HBBS_API_ADMIN_USER and HBBS_API_ADMIN_PASSWORD, or run `hbbs-api user add --admin`, \
+             before this port is reachable from outside"
+        );
+    }
     let app = router(state);
     let listener = tokio::net::TcpListener::bind(&config.listen)
         .await
@@ -226,8 +298,34 @@ pub async fn serve(config: ServeConfig) -> Result<(), String> {
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
+    .with_graceful_shutdown(shutdown_signal())
     .await
     .map_err(|err| err.to_string())
+}
+
+/// In the image this process is PID 1, and the kernel does not apply the
+/// default action of SIGTERM to PID 1. Without a handler `docker stop` waited
+/// out its timeout and killed the process with requests in flight.
+async fn shutdown_signal() {
+    let interrupt = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut stream) => {
+                stream.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = interrupt => {}
+        _ = terminate => {}
+    }
+    log::info!("hbbs-api shutting down");
 }
 
 pub fn add_user(data_dir: &Path, username: &str, password: &str, admin: bool) -> Result<(), String> {

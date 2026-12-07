@@ -105,29 +105,63 @@ function showApp(on) {
   app.classList.toggle('hidden', !on);
 }
 
+// An account with an authenticator or an email code gets a challenge after
+// the password: a secret and no access_token. The code is sent back with that
+// secret. Without this step an admin who turned a second factor on could not
+// use the console again.
+function secondStep(username, data) {
+  const label = data.tfa_type === 'tfa_check'
+    ? 'Enter the 6-digit code from your authenticator app'
+    : 'Enter the code that was emailed to you';
+  const code = window.prompt(label);
+  if (!code) return Promise.reject(new Error('A verification code is required'));
+  return call('POST', '/api/login', {
+    username: username,
+    secret: data.secret,
+    tfaCode: code.trim(),
+    verificationCode: code.trim(),
+    type: 'email_code'
+  });
+}
+
 document.getElementById('login-form').addEventListener('submit', function (event) {
   event.preventDefault();
   setMessage('');
+  const username = document.getElementById('login-user').value;
   call('POST', '/api/login', {
-    username: document.getElementById('login-user').value,
+    username: username,
     password: document.getElementById('login-password').value,
     type: 'account'
   }).then(function (data) {
-    if (!data || !data.user || !data.user.is_admin) {
-      setMessage('Admin only');
+    if (data && !data.access_token && data.secret) return secondStep(username, data);
+    return data;
+  }).then(function (data) {
+    if (!data || !data.access_token) {
+      setMessage('Sign-in failed');
       return;
     }
-    sessionStorage.setItem('hbbs_token', data.access_token || '');
+    if (!data.user || !data.user.is_admin) {
+      // Not an admin: do not leave a session behind.
+      sessionStorage.setItem('hbbs_token', data.access_token);
+      return call('POST', '/api/logout', {}).catch(function () {}).then(function () {
+        sessionStorage.removeItem('hbbs_token');
+        setMessage('Admin only');
+      });
+    }
+    sessionStorage.setItem('hbbs_token', data.access_token);
     showApp(true);
     return openPanel('users');
   }).catch(function (err) { setMessage(err.message); });
 });
 
 document.getElementById('logout').addEventListener('click', function () {
-  const current = token();
-  sessionStorage.removeItem('hbbs_token');
-  showApp(false);
-  if (current) call('POST', '/api/logout', {}).catch(function () {});
+  // The request reads the token, so it has to go out before the token is dropped.
+  const done = function () {
+    sessionStorage.removeItem('hbbs_token');
+    showApp(false);
+  };
+  if (!token()) { done(); return; }
+  call('POST', '/api/logout', {}).catch(function () {}).then(done);
 });
 
 app.querySelector('nav').addEventListener('click', function (event) {
@@ -295,13 +329,13 @@ function renderDevices() {
     const table = h('table');
     table.appendChild(h('tr', {}, [
       h('th', { text: 'ID' }), h('th', { text: 'Name' }), h('th', { text: 'User' }),
-      h('th', { text: 'Device group' }), h('th', { text: 'Enabled' })
+      h('th', { text: 'Device group' }), h('th', { text: 'Enabled' }), h('th', { text: 'Note' })
     ]));
     (results[0].data || []).forEach(function (device) {
       table.appendChild(h('tr', {}, [
         h('td', { text: device.id }), h('td', { text: device.device_name || '' }),
         h('td', { text: device.user }), h('td', { text: device.device_group_name || '' }),
-        h('td', { text: device.enabled ? 'yes' : 'no' })
+        h('td', { text: device.enabled ? 'yes' : 'no' }), h('td', { text: device.note || '' })
       ]));
     });
     const form = h('form');
@@ -324,14 +358,25 @@ function renderDevices() {
     form.appendChild(user);
     form.appendChild(h('label', { for: 'dev-group', text: 'Device group' }));
     form.appendChild(group);
-    form.appendChild(h('label', { for: 'dev-note', text: 'Note (blank clears it when you save)' }));
+    form.appendChild(h('label', { for: 'dev-note', text: 'Note (blank leaves the note; a single - clears it)' }));
     form.appendChild(note);
     form.appendChild(h('label', { for: 'dev-enabled', text: 'Enabled' }));
     form.appendChild(enabled);
     form.appendChild(h('button', { type: 'submit', text: 'Save device' }));
+    const remove = h('button', { type: 'button', text: 'Delete device' });
+    remove.addEventListener('click', function () {
+      const value = id.value.trim();
+      if (!value) { setMessage('Enter the device ID to delete'); return; }
+      if (!window.confirm('Delete device ' + value + '? Its sign-in ends, and the device that really has this ID can sign in with it again.')) return;
+      call('DELETE', '/api/console/devices/' + encodeURIComponent(value))
+        .then(function () { return renderDevices(); }).catch(function (err) { setMessage(err.message); });
+    });
+    form.appendChild(remove);
     form.addEventListener('submit', function (event) {
       event.preventDefault();
-      const body = { note: note.value };
+      const body = {};
+      if (note.value.trim() === '-') body.note = '';
+      else if (note.value.trim()) body.note = note.value;
       if (user.value.trim()) body.user = user.value.trim();
       if (group.value === '-') body.device_group = '';
       else if (group.value) body.device_group = group.value;

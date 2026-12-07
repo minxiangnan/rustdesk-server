@@ -183,11 +183,13 @@ pub fn sanitize_peer(input: &Value, personal: bool) -> Result<Value, &'static st
             Value::String(if on { "true" } else { "false" }.to_owned()),
         );
     }
-    if let Some(value) = obj.get("same_server") {
-        let Value::Bool(same) = value else {
-            return Err("Invalid same_server");
-        };
-        out.insert("same_server".to_owned(), Value::Bool(*same));
+    // The client serializes an unset `bool? sameServer` as JSON null.
+    match obj.get("same_server") {
+        None | Some(Value::Null) => {}
+        Some(Value::Bool(same)) => {
+            out.insert("same_server".to_owned(), Value::Bool(*same));
+        }
+        Some(_) => return Err("Invalid same_server"),
     }
     Ok(Value::Object(out))
 }
@@ -265,7 +267,7 @@ fn string_field(
     max_bytes: usize,
 ) -> Result<Option<String>, &'static str> {
     match obj.get(key) {
-        None => Ok(None),
+        None | Some(Value::Null) => Ok(None),
         Some(Value::String(text)) => {
             if text.chars().count() > max_chars || text.len() > max_bytes || text.chars().any(char::is_control)
             {

@@ -13,11 +13,10 @@ use rand::RngCore;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::db::{FinishLogin, Session};
+use crate::db::{FinishLogin, Session, SESSION_TTL_SECS};
 use crate::trust::{self, valid_id, Claims, TRUST_TTL_SECS};
 use crate::AppState;
 
-const SESSION_TTL_SECS: i64 = 30 * 24 * 60 * 60;
 const BAD_LOGIN: &str = "Incorrect username or password";
 const AB_LIMIT: usize = 1_048_576;
 const SYSINFO_LIMIT: usize = 64 * 1024;
@@ -82,16 +81,23 @@ pub fn valid_password(value: &str) -> bool {
 /// The socket address is the client, unless a trusted proxy appended the
 /// address it actually accepted. The left-most X-Forwarded-For value is
 /// whatever the caller sent, so the rate limit uses the right-most address.
+/// A proxy may append its address as a second header line instead of to the
+/// first one, so the last line is read first.
 pub(crate) fn client_ip(addr: SocketAddr, headers: &HeaderMap, trust_proxy: bool) -> String {
     if trust_proxy {
-        if let Some(forwarded) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-            if let Some(ip) = forwarded
-                .rsplit(',')
-                .map(str::trim)
-                .find(|part| part.parse::<std::net::IpAddr>().is_ok())
-            {
-                return ip.to_owned();
-            }
+        let lines: Vec<&str> = headers
+            .get_all("x-forwarded-for")
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .collect();
+        if let Some(ip) = lines
+            .iter()
+            .rev()
+            .flat_map(|line| line.rsplit(','))
+            .map(str::trim)
+            .find(|part| part.parse::<std::net::IpAddr>().is_ok())
+        {
+            return ip.to_owned();
         }
     }
     addr.ip().to_string()
@@ -203,6 +209,13 @@ pub async fn health() -> Json<Value> {
     Json(json!({"ok": true}))
 }
 
+/// The client treats an empty body as success on some calls (`--assign`
+/// prints "Done!"), so an unknown path answers with a JSON error, not the
+/// framework's empty 404.
+pub async fn not_found() -> Response {
+    json_error(StatusCode::NOT_FOUND, "Not found")
+}
+
 pub async fn login_options(State(state): State<AppState>) -> Response {
     match state.inner().db.oidc_names() {
         Ok(names) => Json(
@@ -292,7 +305,9 @@ pub async fn login(
     if !body.secret.is_empty() {
         return crate::second_factor::complete(state, addr, headers, body).await;
     }
-    if body.username.is_empty() || body.password.is_empty() {
+    // No account has a name outside this shape. Checking here keeps a megabyte
+    // of junk out of the rate-limit table, where every distinct name is a row.
+    if !valid_username(&body.username) || body.password.is_empty() {
         return json_error(StatusCode::BAD_REQUEST, BAD_LOGIN);
     }
     if body.password.len() > 512 {
@@ -310,13 +325,8 @@ pub async fn login(
             return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error");
         }
     };
-    let password_ok = match &user {
-        Some(user) => state.inner().passwords.verify(&body.password, &user.password_hash),
-        None => {
-            state.inner().passwords.verify_dummy(&body.password);
-            false
-        }
-    };
+    let stored = user.as_ref().map(|user| user.password_hash.clone());
+    let password_ok = check_password(&state, body.password.clone(), stored).await;
     if !password_ok {
         if let Err(err) = state.inner().db.record_login_failure(&limit_key, now()) {
             log::error!("record login failure: {err}");
@@ -340,7 +350,28 @@ pub async fn login(
     }
 }
 
-fn check_limit(state: &AppState, key: &str) -> Result<(), Response> {
+
+/// Argon2 runs off the async workers, two at a time, so a burst of sign-ins does not
+/// hold up heartbeats or the trust checks made while a connection is being opened.
+async fn check_password(state: &AppState, password: String, stored: Option<String>) -> bool {
+    let Some(_slot) = state.inner().passwords.slot().await else {
+        return false;
+    };
+    let state = state.clone();
+    tokio::task::spawn_blocking(move || {
+        let passwords = &state.inner().passwords;
+        match stored {
+            Some(stored) => passwords.verify(&password, &stored),
+            None => {
+                passwords.verify_dummy(&password);
+                false
+            }
+        }
+    })
+    .await
+    .unwrap_or(false)
+}
+pub(crate) fn check_limit(state: &AppState, key: &str) -> Result<(), Response> {
     match state.inner().db.login_limited(key, now()) {
         Ok(true) => Err(json_error(StatusCode::TOO_MANY_REQUESTS, "Too many attempts")),
         Ok(false) => Ok(()),
@@ -401,6 +432,9 @@ pub(crate) fn login_json(
                 StatusCode::CONFLICT,
                 "This ID is already registered to another account",
             ));
+        }
+        Ok(FinishLogin::TooManyDevices) => {
+            return Err(json_error(StatusCode::BAD_REQUEST, "Too many devices"));
         }
         Err(err) => {
             log::error!("finish login failed: {err}");
@@ -619,23 +653,30 @@ pub async fn heartbeat(State(state): State<AppState>, Json(body): Json<IdBody>) 
     }
 }
 
+/// The client uploads again on its next 3 second tick when the answer is
+/// `ID_NOT_FOUND`, and waits two minutes on any other text. A device that is
+/// not signed in has no row here and never will from a sysinfo post, so it
+/// gets the slow answer. `ID_NOT_FOUND` would make it post every 3 seconds
+/// for as long as it runs.
+const SYSINFO_NOT_BOUND: &str = "NOT_BOUND";
+
 pub async fn sysinfo(State(state): State<AppState>, body: String) -> Response {
     if body.len() > SYSINFO_LIMIT {
-        return "ID_NOT_FOUND".into_response();
+        return SYSINFO_NOT_BOUND.into_response();
     }
     let value: Value = match serde_json::from_str(&body) {
         Ok(value) => value,
-        Err(_) => return "ID_NOT_FOUND".into_response(),
+        Err(_) => return SYSINFO_NOT_BOUND.into_response(),
     };
     let id = value.get("id").and_then(Value::as_str).unwrap_or("");
     let uuid = value.get("uuid").and_then(Value::as_str).unwrap_or("");
     let hostname = value.get("hostname").and_then(Value::as_str).unwrap_or("");
     match state.inner().db.apply_sysinfo(id, uuid, hostname, now()) {
         Ok(true) => "SYSINFO_UPDATED".into_response(),
-        Ok(false) => "ID_NOT_FOUND".into_response(),
+        Ok(false) => SYSINFO_NOT_BOUND.into_response(),
         Err(err) => {
             log::error!("sysinfo failed: {err}");
-            "ID_NOT_FOUND".into_response()
+            SYSINFO_NOT_BOUND.into_response()
         }
     }
 }

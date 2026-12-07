@@ -36,6 +36,12 @@ fn run() -> Result<(), String> {
         args.remove(0);
         return hbbs_api::group_command(&data_dir, &mut args);
     }
+    if args.first().map(String::as_str) == Some("health") {
+        args.remove(0);
+        let listen =
+            take_value(&mut args, "--listen")?.unwrap_or_else(|| "127.0.0.1:21114".to_owned());
+        return hbbs_api::health_check(&listen);
+    }
     let listen = take_value(&mut args, "--listen")?.unwrap_or_else(|| "0.0.0.0:21114".to_owned());
     if !args.is_empty() {
         return Err(format!("unknown arguments: {}", args.join(" ")));
@@ -50,6 +56,8 @@ fn run() -> Result<(), String> {
         listen,
         allow_register: env_flag("HBBS_API_ALLOW_REGISTER"),
         trust_proxy: env_flag("HBBS_API_TRUST_PROXY"),
+        id_server: env::var("HBBS_API_ID_SERVER").unwrap_or_default(),
+        relay_server: env::var("HBBS_API_RELAY_SERVER").unwrap_or_default(),
     };
     let runtime = tokio::runtime::Runtime::new().map_err(|err| err.to_string())?;
     runtime.block_on(hbbs_api::serve(config))
@@ -143,6 +151,14 @@ hbbs-api [--data-dir DIR] [--listen ADDR]
   HBBS_API_TRUST_PROXY=1      rate-limit using X-Forwarded-For
   HBBS_API_ADMIN_USER         create this admin on startup if the user is missing
   HBBS_API_ADMIN_PASSWORD     password for that new admin; an existing user is kept
+  HBBS_API_ID_SERVER          ID server signed-in devices are set to, e.g. rd.example.net
+  HBBS_API_RELAY_SERVER       relay server they are set to, e.g. rd.example.net:21117
+                              (with the key hbbs keeps in DIR/id_ed25519.pub)
+
+hbbs-api health [--listen ADDR]
+
+  Exits 0 when the API at ADDR (default 127.0.0.1:21114) answers its health
+  check. For the container health check: the image has no HTTP client.
 
 hbbs-api user add --name NAME [--admin] [--data-dir DIR] [--password-file PATH]
 

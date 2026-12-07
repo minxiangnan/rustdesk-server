@@ -6,6 +6,28 @@ use crate::trust::valid_id;
 
 const LOGIN_WINDOW_SECS: i64 = 15 * 60;
 const LOGIN_MAX_FAILURES: i64 = 8;
+/// Sign-ins started with a login service and not finished. Each is a row an
+/// anonymous caller can add, so they are capped.
+const OIDC_MAX_PENDING: i64 = 100;
+/// The `result` of a sign-in the user allowed on the confirmation page. The
+/// session is made when the device collects it, so no token is stored here.
+pub(crate) const OIDC_ALLOWED: &str = "allowed";
+/// The lists read these back whole and refuse when there are more, so adding
+/// one more is refused instead: past the limit, every read of that list failed.
+pub(crate) const USER_GROUP_LIMIT: i64 = 500;
+pub(crate) const DEVICE_GROUP_LIMIT: i64 = 500;
+pub(crate) const STRATEGY_LIMIT: i64 = 500;
+pub(crate) const BOUND_DEVICE_LIMIT: i64 = 5000;
+
+/// A session lasts this long after it was last used. A signed-in device that
+/// keeps running keeps its session: same-account trust is checked with the
+/// controlled device's own session, so a fixed 30 day life made an unattended
+/// machine stop accepting its owner a month after sign-in, with no message.
+pub(crate) const SESSION_TTL_SECS: i64 = 30 * 24 * 60 * 60;
+
+/// The uuid of a device row whose device has signed out. A real uuid is never
+/// empty, so every lookup by id and uuid misses such a row.
+pub(crate) const UNBOUND_UUID: &str = "";
 
 pub struct Db {
     conn: std::sync::Mutex<Connection>,
@@ -35,6 +57,26 @@ pub struct Session {
 pub enum FinishLogin {
     Ok,
     IdTaken,
+    TooManyDevices,
+}
+
+/// Refuses an insert that would take `table` past `limit` rows matching `filter`.
+pub(crate) fn below_limit(
+    conn: &Connection,
+    table: &str,
+    filter: &str,
+    limit: i64,
+    message: &str,
+) -> Result<(), String> {
+    let count: i64 = conn
+        .query_row(&format!("SELECT COUNT(*) FROM {table} WHERE {filter}"), [], |row| {
+            row.get(0)
+        })
+        .map_err(|err| err.to_string())?;
+    if count >= limit {
+        return Err(format!("bad: {message}"));
+    }
+    Ok(())
 }
 
 pub(crate) enum Consume {
@@ -86,6 +128,8 @@ impl Db {
                 expires_at INTEGER NOT NULL,
                 created_at INTEGER NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS sessions_expires ON sessions(expires_at);
+            CREATE INDEX IF NOT EXISTS sessions_device ON sessions(device_id);
             CREATE TABLE IF NOT EXISTS address_books (
                 user_id INTEGER PRIMARY KEY,
                 data TEXT NOT NULL,
@@ -309,6 +353,13 @@ impl Db {
                 .map_err(|err| err.to_string())?;
             }
             _ => {
+                // A row only matters inside its window. Without this the table
+                // kept one row per failed key for ever.
+                conn.execute(
+                    "DELETE FROM login_attempts WHERE window_start <= ?",
+                    [now.saturating_sub(LOGIN_WINDOW_SECS)],
+                )
+                .map_err(|err| err.to_string())?;
                 conn.execute(
                     "INSERT INTO login_attempts (key, failures, window_start) VALUES (?, 1, ?)
                      ON CONFLICT(key) DO UPDATE SET failures = 1, window_start = excluded.window_start",
@@ -350,21 +401,27 @@ impl Db {
                 .optional()
                 .map_err(|err| err.to_string())?;
             let id = if let Some((id, owner, stored_uuid)) = existing {
-                if stored_uuid != uuid {
+                // An empty uuid is a device that signed out. Its row is kept so
+                // that what an admin set on it (disabled, group, strategy,
+                // note) is still there when the id signs in again.
+                if stored_uuid != UNBOUND_UUID && stored_uuid != uuid {
                     return Ok(FinishLogin::IdTaken);
+                }
+                if stored_uuid == UNBOUND_UUID && !bound_device_room(&tx)? {
+                    return Ok(FinishLogin::TooManyDevices);
                 }
                 if owner == user_id {
                     tx.execute(
-                        "UPDATE devices SET user_id = ?, info = ?, last_seen = ? WHERE id = ?",
-                        params![user_id, info, now, id],
+                        "UPDATE devices SET user_id = ?, uuid = ?, info = ?, last_seen = ? WHERE id = ?",
+                        params![user_id, uuid, info, now, id],
                     )
                     .map_err(|err| err.to_string())?;
                 } else {
                     tx.execute(
                         "UPDATE devices
-                         SET user_id = ?, info = ?, last_seen = ?, trust_enabled = 1
+                         SET user_id = ?, uuid = ?, info = ?, last_seen = ?, trust_enabled = 1
                          WHERE id = ?",
-                        params![user_id, info, now, id],
+                        params![user_id, uuid, info, now, id],
                     )
                     .map_err(|err| err.to_string())?;
                 }
@@ -372,6 +429,9 @@ impl Db {
                     .map_err(|err| err.to_string())?;
                 id
             } else {
+                if !bound_device_room(&tx)? {
+                    return Ok(FinishLogin::TooManyDevices);
+                }
                 tx.execute(
                     "INSERT INTO devices (user_id, rustdesk_id, uuid, info, last_seen, trust_enabled, created_at)
                      VALUES (?, ?, ?, ?, ?, 1, ?)",
@@ -400,6 +460,7 @@ impl Db {
         let conn = self.lock()?;
         conn.execute("DELETE FROM sessions WHERE expires_at < ?", [now])
             .map_err(|err| err.to_string())?;
+        renew_sessions(&conn, "token_hash = ?1", token_hash, now)?;
         conn.query_row(
             "SELECT s.user_id, s.device_id, u.username, u.is_admin, u.status, u.display_name,
                     d.rustdesk_id
@@ -424,9 +485,14 @@ impl Db {
         .map_err(|err| err.to_string())
     }
 
+    /// Signing out unbinds the device: its sessions go and its uuid is
+    /// cleared, so it drops out of every list, heartbeat, and trust check.
+    /// The row stays. Deleting it let a device an admin had disabled come back
+    /// enabled, and with no group or strategy, by signing out and in again.
     pub fn logout(&self, token_hash: &str) -> Result<(), String> {
-        let conn = self.lock()?;
-        let device: Option<Option<i64>> = conn
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(|err| err.to_string())?;
+        let device: Option<Option<i64>> = tx
             .query_row(
                 "SELECT device_id FROM sessions WHERE token_hash = ?",
                 [token_hash],
@@ -434,18 +500,25 @@ impl Db {
             )
             .optional()
             .map_err(|err| err.to_string())?;
-        conn.execute("DELETE FROM sessions WHERE token_hash = ?", [token_hash])
+        tx.execute("DELETE FROM sessions WHERE token_hash = ?", [token_hash])
             .map_err(|err| err.to_string())?;
         if let Some(Some(device_id)) = device {
-            conn.execute("DELETE FROM sessions WHERE device_id = ?", [device_id])
+            tx.execute("DELETE FROM sessions WHERE device_id = ?", [device_id])
                 .map_err(|err| err.to_string())?;
-            conn.execute("DELETE FROM devices WHERE id = ?", [device_id])
-                .map_err(|err| err.to_string())?;
+            tx.execute(
+                "UPDATE devices SET uuid = ? WHERE id = ?",
+                params![UNBOUND_UUID, device_id],
+            )
+            .map_err(|err| err.to_string())?;
         }
+        tx.commit().map_err(|err| err.to_string())?;
         Ok(())
     }
 
     pub fn touch(&self, rustdesk_id: &str, uuid: &str, now: i64) -> Result<bool, String> {
+        if uuid == UNBOUND_UUID {
+            return Ok(false);
+        }
         let conn = self.lock()?;
         let changed = conn
             .execute(
@@ -453,6 +526,15 @@ impl Db {
                 params![now, rustdesk_id, uuid],
             )
             .map_err(|err| err.to_string())?;
+        if changed == 1 {
+            // The heartbeat is the only call an idle, unattended device makes.
+            renew_sessions(
+                &conn,
+                "device_id = (SELECT id FROM devices WHERE rustdesk_id = ?1)",
+                rustdesk_id,
+                now,
+            )?;
+        }
         Ok(changed == 1)
     }
 
@@ -463,6 +545,9 @@ impl Db {
         hostname: &str,
         now: i64,
     ) -> Result<bool, String> {
+        if uuid == UNBOUND_UUID {
+            return Ok(false);
+        }
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(|err| err.to_string())?;
         let existing: Option<(i64, String)> = tx
@@ -538,7 +623,8 @@ impl Db {
             .query_row(
                 "SELECT a.user_id, b.user_id, a.trust_enabled, b.trust_enabled, a.enabled, b.enabled
                  FROM devices a, devices b
-                 WHERE a.rustdesk_id = ? AND b.rustdesk_id = ?",
+                 WHERE a.rustdesk_id = ? AND b.rustdesk_id = ?
+                   AND a.uuid != '' AND b.uuid != ''",
                 params![from_id, to_id],
                 |row| {
                     Ok((
@@ -898,6 +984,12 @@ impl Db {
         let tx = conn.transaction().map_err(|err| err.to_string())?;
         tx.execute("DELETE FROM oidc_logins WHERE expires_at < ?", [now])
             .map_err(|err| err.to_string())?;
+        let pending: i64 = tx
+            .query_row("SELECT COUNT(*) FROM oidc_logins", [], |row| row.get(0))
+            .map_err(|err| err.to_string())?;
+        if pending >= OIDC_MAX_PENDING {
+            return Err("bad: Too many sign-ins in progress".to_owned());
+        }
         tx.execute(
             "INSERT INTO oidc_logins
              (code_hash, provider, device_id, device_uuid, device_info, verifier, expires_at)
@@ -912,7 +1004,7 @@ impl Db {
         let conn = self.lock()?;
         conn.query_row(
             "SELECT l.device_id, l.device_uuid, l.device_info, l.verifier, l.expires_at, l.result,
-                    p.issuer, p.client_id, p.client_secret, p.redirect_url
+                    p.issuer, p.client_id, p.client_secret, p.redirect_url, l.user_id
              FROM oidc_logins l JOIN oidc_providers p ON p.name = l.provider
              WHERE l.code_hash = ?",
             [code_hash],
@@ -928,11 +1020,87 @@ impl Db {
                     client_id: row.get(7)?,
                     client_secret: row.get(8)?,
                     redirect_url: row.get(9)?,
+                    user_id: row.get(10)?,
                 })
             },
         )
         .optional()
         .map_err(|err| err.to_string())
+    }
+
+    /// The account the login service vouched for, waiting for the user to allow
+    /// the device on the confirmation page that `confirm_hash` belongs to.
+    pub(crate) fn set_oidc_user(
+        &self,
+        code_hash: &str,
+        user_id: i64,
+        confirm_hash: &str,
+    ) -> Result<bool, String> {
+        let conn = self.lock()?;
+        let changed = conn
+            .execute(
+                "UPDATE oidc_logins SET user_id = ?, confirm_hash = ?
+                 WHERE code_hash = ? AND result = '' AND user_id = 0",
+                params![user_id, confirm_hash, code_hash],
+            )
+            .map_err(|err| err.to_string())?;
+        Ok(changed > 0)
+    }
+
+    /// The answer on the confirmation page. Only the page the login service
+    /// redirected to knows `confirm_hash`'s secret.
+    pub(crate) fn confirm_oidc(
+        &self,
+        code_hash: &str,
+        confirm_hash: &str,
+        result: &str,
+        now: i64,
+    ) -> Result<bool, String> {
+        let conn = self.lock()?;
+        let changed = conn
+            .execute(
+                "UPDATE oidc_logins SET result = ?
+                 WHERE code_hash = ? AND confirm_hash = ? AND confirm_hash != ''
+                   AND user_id != 0 AND result = '' AND expires_at >= ?",
+                params![result, code_hash, confirm_hash, now],
+            )
+            .map_err(|err| err.to_string())?;
+        Ok(changed > 0)
+    }
+
+    /// Removes a finished sign-in for the device that started it and returns its
+    /// result, so it can be collected once.
+    pub(crate) fn take_oidc_login(
+        &self,
+        code_hash: &str,
+        device_id: &str,
+        device_uuid: &str,
+        now: i64,
+    ) -> Result<Option<(String, Option<User>)>, String> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(|err| err.to_string())?;
+        let found: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT result, user_id FROM oidc_logins
+                 WHERE code_hash = ? AND device_id = ? AND device_uuid = ?
+                   AND result != '' AND expires_at >= ?",
+                params![code_hash, device_id, device_uuid, now],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|err| err.to_string())?;
+        let Some((result, user_id)) = found else {
+            return Ok(None);
+        };
+        tx.execute("DELETE FROM oidc_logins WHERE code_hash = ?", [code_hash])
+            .map_err(|err| err.to_string())?;
+        let user = if result == OIDC_ALLOWED && user_id != 0 {
+            Some(read_user_id(&tx, user_id)?)
+        } else {
+            None
+        };
+        tx.commit().map_err(|err| err.to_string())?;
+        Ok(Some((result, user)))
     }
 
     pub(crate) fn set_oidc_result(&self, code_hash: &str, result: &str) -> Result<bool, String> {
@@ -1100,6 +1268,7 @@ pub(crate) struct OidcProvider {
 }
 
 pub(crate) struct OidcPending {
+    pub user_id: i64,
     pub device_id: String,
     pub device_uuid: String,
     pub device_info: String,
@@ -1145,7 +1314,26 @@ fn put_setting(conn: &Connection, key: &str, value: &str) -> Result<(), String> 
     Ok(())
 }
 
+fn bound_device_room(conn: &Connection) -> Result<bool, String> {
+    match below_limit(
+        conn,
+        "devices",
+        "uuid != ''",
+        BOUND_DEVICE_LIMIT,
+        "Too many devices",
+    ) {
+        Ok(()) => Ok(true),
+        Err(err) if err.starts_with("bad: ") => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
 fn ensure_columns(conn: &Connection) -> Result<(), String> {
+    add_column(conn, "oidc_logins", "user_id", "INTEGER NOT NULL DEFAULT 0")?;
+    add_column(conn, "oidc_logins", "confirm_hash", "TEXT NOT NULL DEFAULT ''")?;
+    // Older versions kept the issued session token in `result` until it was read.
+    conn.execute("DELETE FROM oidc_logins WHERE result LIKE '%access_token%'", [])
+        .map_err(|err| err.to_string())?;
     add_column(conn, "devices", "note", "TEXT NOT NULL DEFAULT ''")?;
     add_column(conn, "devices", "enabled", "INTEGER NOT NULL DEFAULT 1")?;
     add_column(conn, "devices", "device_group_id", "INTEGER")?;
@@ -1196,6 +1384,26 @@ fn ensure_columns(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
+/// Pushes a live session's end back to a full life once half of it is gone.
+/// Writing only then keeps this to one write per session every two weeks.
+/// An expired session is never brought back.
+fn renew_sessions(conn: &Connection, filter: &str, value: &str, now: i64) -> Result<(), String> {
+    conn.execute(
+        &format!(
+            "UPDATE sessions SET expires_at = ?2
+             WHERE {filter} AND expires_at >= ?3 AND expires_at < ?4"
+        ),
+        params![
+            value,
+            now.saturating_add(SESSION_TTL_SECS),
+            now,
+            now.saturating_add(SESSION_TTL_SECS / 2)
+        ],
+    )
+    .map_err(|err| err.to_string())?;
+    Ok(())
+}
+
 fn add_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<(), String> {
     let mut stmt = conn
         .prepare(&format!("PRAGMA table_info({table})"))
@@ -1226,6 +1434,18 @@ fn read_user(row: &rusqlite::Row<'_>) -> rusqlite::Result<User> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_group_past_the_limit_is_refused_and_the_list_still_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("hbbs-api.sqlite3")).unwrap();
+        for n in 0..DEVICE_GROUP_LIMIT {
+            db.insert_device_group(&format!("g{n}"), "", 1).unwrap();
+        }
+        let refused = db.insert_device_group("one-more", "", 1).unwrap_err();
+        assert_eq!(refused, "bad: Too many device groups");
+        assert!(db.console_device_groups().is_ok());
+    }
 
     #[test]
     fn old_database_gains_device_and_group_columns() {

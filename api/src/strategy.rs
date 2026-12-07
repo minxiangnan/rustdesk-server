@@ -89,6 +89,9 @@ impl Db {
         rustdesk_id: &str,
         uuid: &str,
     ) -> Result<Option<EffectiveStrategy>, String> {
+        if uuid == crate::db::UNBOUND_UUID {
+            return Ok(None);
+        }
         let conn = self.lock()?;
         let row: Option<(Option<i64>, i64, Option<i64>, i64, Option<i64>, i64)> = conn
             .query_row(
@@ -182,6 +185,13 @@ impl Db {
         check_options(options)?;
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(|err| err.to_string())?;
+        crate::db::below_limit(
+            &tx,
+            "strategies",
+            "1",
+            crate::db::STRATEGY_LIMIT,
+            "Too many strategies",
+        )?;
         let stamp = next_stamp(&tx, now)?;
         tx.execute(
             "INSERT INTO strategies (name, options, updated_at) VALUES (?, ?, ?)",

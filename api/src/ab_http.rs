@@ -195,7 +195,9 @@ pub async fn peer_delete(
         Ok(opened) => opened,
         Err(response) => return response,
     };
-    if ids.len() > 100 {
+    // The client sends a whole multi-selection in one request, so the cap is
+    // the size of a full book.
+    if ids.len() > ab::MAX_PEERS as usize {
         return json_error(StatusCode::BAD_REQUEST, "Too many devices");
     }
     for id in &ids {
