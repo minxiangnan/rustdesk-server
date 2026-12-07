@@ -472,10 +472,10 @@ async fn logout_unbinds_and_id_is_not_stolen_by_a_different_install() {
 #[tokio::test]
 async fn same_account_trust_token_is_single_use_and_not_a_username() {
     let api = spawn(false).await;
-    let alice = register(&api, "alice-unique", "password-1", "111", "uuid-a").await;
+    let alice = register(&api, "alice-unique@example.com", "password-1", "111", "uuid-a").await;
     let alice: Value = alice.json().await.unwrap();
     let token_a = token_of(&alice);
-    let second = login(&api, "alice-unique", "password-1", "222", "uuid-b").await;
+    let second = login(&api, "Alice-Unique@example.com", "password-1", "222", "uuid-b").await;
     let second: Value = second.json().await.unwrap();
     let token_b = token_of(&second);
 

@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 
 use crate::db::{OidcAccount, OidcProvider, User, OIDC_ALLOWED};
 use crate::http::{
-    check_limit, client_ip, json_error, login_json, now, require_session, valid_username,
+    check_limit, client_ip, json_error, login_json, now, require_session, valid_slug,
     Credentials,
 };
 use crate::AppState;
@@ -55,7 +55,7 @@ pub async fn auth(
         Ok(request) => request,
         Err(_) => return error_body("Invalid request"),
     };
-    if !valid_username(&request.op) {
+    if !valid_slug(&request.op) {
         return error_body("Unknown login option");
     }
     if !request.id.is_empty()
@@ -305,7 +305,7 @@ pub async fn save(
         return response;
     }
     let name = body.name.trim();
-    if !valid_username(name) || !allowed_url(body.issuer.trim()) || !allowed_url(body.redirect_url.trim())
+    if !valid_slug(name) || !allowed_url(body.issuer.trim()) || !allowed_url(body.redirect_url.trim())
     {
         return json_error(StatusCode::BAD_REQUEST, "Invalid login option");
     }
@@ -471,7 +471,7 @@ async fn finish_callback(
         .hash(&random_token())
         .map_err(|err| err.to_string())?;
     let mut candidates = Vec::new();
-    if valid_username(preferred) {
+    if valid_slug(preferred) {
         candidates.push(preferred.to_owned());
     }
     let fallback = format!("oidc{}", &sha256_hex(&format!("{}\n{subject}", pending.issuer))[..8]);

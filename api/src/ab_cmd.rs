@@ -32,7 +32,7 @@ pub fn group_command(data_dir: &Path, args: &mut Vec<String>) -> Result<(), Stri
             if !args.is_empty() {
                 return Err(format!("unknown arguments: {}", args.join(" ")));
             }
-            let name = if http::valid_username(&name) {
+            let name = if http::valid_slug(&name) {
                 name
             } else {
                 return Err("Invalid group name".to_owned());

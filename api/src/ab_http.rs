@@ -602,7 +602,7 @@ pub async fn group_add(
         return json_error(StatusCode::FORBIDDEN, "Admin only");
     }
     let name = body.name.trim();
-    if !crate::http::valid_username(name) {
+    if !crate::http::valid_slug(name) {
         return json_error(StatusCode::BAD_REQUEST, "Invalid group name");
     }
     let name = name.to_owned();
