@@ -1,0 +1,51 @@
+name: Build master server
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    if: github.ref == 'refs/heads/master'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-22.04
+          - arch: arm64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          submodules: recursive
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake pkg-config libssl-dev protobuf-compiler
+
+      - name: Build server programs
+        run: |
+          cargo build --locked --release --bins
+          cargo build --locked --release --manifest-path api/Cargo.toml
+
+      - name: Check and package native binaries
+        run: |
+          target/release/hbbs --version
+          target/release/hbbr --version
+          api/target/release/hbbs-api --help
+          tar czf rustdesk-server-linux-${{ matrix.arch }}.tar.gz \
+            -C "$GITHUB_WORKSPACE/target/release" hbbs hbbr rustdesk-utils \
+            -C "$GITHUB_WORKSPACE/api/target/release" hbbs-api
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rustdesk-server-linux-${{ matrix.arch }}
+          path: rustdesk-server-linux-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
